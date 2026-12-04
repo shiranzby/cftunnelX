@@ -11,7 +11,7 @@
 # platforms: linux/amd64,linux/arm64 —— 结果 arm64 镜像里装的是 amd64 二进制，
 # 在 arm64 设备上启动即 exec format error。
 # =============================================================================
-FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS builder
 
 # TARGETARCH / TARGETOS / BUILDARCH 由 buildx 依据 --platform 自动注入（amd64、arm64、arm、386…）
 ARG BUILDARCH
