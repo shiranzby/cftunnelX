@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -89,7 +90,9 @@ func (c *Client) rawGet(ctx context.Context, path string) (int, apiEnvelope, err
 	}
 	var env apiEnvelope
 	if len(body) > 0 {
-		_ = json.Unmarshal(body, &env)
+		if jerr := json.Unmarshal(body, &env); jerr != nil {
+			return resp.StatusCode, apiEnvelope{}, fmt.Errorf("Cloudflare API 返回非 JSON 响应 (HTTP %d): %w", resp.StatusCode, jerr)
+		}
 	}
 	return resp.StatusCode, env, nil
 }
@@ -130,7 +133,7 @@ func (c *Client) DiagnoseCredentials(ctx context.Context) CredentialDiagnosis {
 		return d
 	}
 	d.AccountChecked = true
-	if status, env, err := c.rawGet(ctx, "/accounts/"+strings.TrimSpace(c.accountID)); err != nil {
+	if status, env, err := c.rawGet(ctx, "/accounts/"+url.PathEscape(strings.TrimSpace(c.accountID))); err != nil {
 		d.AccountMessage = "无法连接 Cloudflare API：" + describeNetErr(err)
 	} else if status == http.StatusOK && env.Success {
 		d.AccountOK = true
@@ -164,6 +167,10 @@ func (c *Client) DiagnoseCredentials(ctx context.Context) CredentialDiagnosis {
 		return d
 	}
 	d.ZonesMessage = zErr.Error()
+	// 第二层若已给出更严重的账号错误（如 404），不要被第三层的 Zone 权限提示覆盖
+	if d.Hint != "" {
+		return d
+	}
 	lower := strings.ToLower(d.ZonesMessage)
 	switch {
 	case strings.Contains(lower, "403") || strings.Contains(lower, "9109") ||

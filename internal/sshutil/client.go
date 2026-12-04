@@ -2,32 +2,36 @@ package sshutil
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
+	"github.com/shiranzby/cftunnelX/internal/config"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
-	"golang.org/x/crypto/ssh/knownhosts"
 )
 
 // ConnectConfig SSH 连接参数
 type ConnectConfig struct {
-	Host     string // IP 或域名
-	Port     int    // 默认 22
-	User     string // 默认 root
-	Password string // 密码认证
-	KeyPath  string // 私钥路径
+	Host                string // IP 或域名
+	Port                int    // 默认 22
+	User                string // 默认 root
+	Password            string // 密码认证
+	KeyPath             string // 私钥路径
+	ExpectedFingerprint string // 可选：固定预期主机 SHA256 指纹（如 SHA256:...）
 }
 
-// Addr 返回 host:port
+// Addr 返回 host:port（兼容 IPv6 字面量）
 func (c *ConnectConfig) Addr() string {
 	port := c.Port
 	if port == 0 {
 		port = 22
 	}
-	return fmt.Sprintf("%s:%d", c.Host, port)
+	return net.JoinHostPort(strings.TrimSpace(c.Host), strconv.Itoa(port))
 }
 
 // Connect 建立 SSH 连接
@@ -44,19 +48,30 @@ func Connect(cfg *ConnectConfig) (*ssh.Client, error) {
 		}
 	}
 
-	// 2. 密码
+	// 2. 密码（同时支持 KeyboardInteractive，适配启用 PAM 认证的 VPS）
 	if cfg.Password != "" {
-		authMethods = append(authMethods, ssh.Password(cfg.Password))
+		pw := cfg.Password
+		authMethods = append(authMethods,
+			ssh.Password(pw),
+			ssh.KeyboardInteractive(func(user, instruction string, questions []string, echos []bool) ([]string, error) {
+				answers := make([]string, len(questions))
+				for i := range questions {
+					answers[i] = pw
+				}
+				return answers, nil
+			}),
+		)
 	}
 
-	// 3. SSH Agent
-	if m, err := authFromAgent(); err == nil {
+	// 3. SSH Agent（握手结束后关闭 unix socket，避免泄漏 fd）
+	if m, closer, err := authFromAgent(); err == nil {
+		defer closer.Close()
 		authMethods = append(authMethods, m)
 	}
 
 	// 4. 默认密钥路径
-	if cfg.KeyPath == "" {
-		home, _ := os.UserHomeDir()
+	home, homeErr := os.UserHomeDir()
+	if cfg.KeyPath == "" && homeErr == nil && home != "" {
 		for _, name := range []string{"id_ed25519", "id_rsa"} {
 			p := filepath.Join(home, ".ssh", name)
 			if m, err := authFromKeyFile(p); err == nil {
@@ -69,19 +84,22 @@ func Connect(cfg *ConnectConfig) (*ssh.Client, error) {
 		return nil, fmt.Errorf("无可用的 SSH 认证方式，请指定 --key 或 --password")
 	}
 
-	// known_hosts 校验
-	var hostKeyCallback ssh.HostKeyCallback
-	home, _ := os.UserHomeDir()
-	knownHostsPath := filepath.Join(home, ".ssh", "known_hosts")
-	if cb, err := knownhosts.New(knownHostsPath); err == nil {
-		hostKeyCallback = cb
-	} else {
-		fmt.Println("⚠ 未找到 known_hosts，跳过主机指纹校验")
-		hostKeyCallback = ssh.InsecureIgnoreHostKey()
+	// TOFU 主机指纹校验：优先核对用户 ~/.ssh/known_hosts 与配置目录下的 known_hosts；
+	// 首次连接记录 SHA256 指纹，后续若主机公钥变更则强制拒绝（防止中间人攻击）。
+	userKnownHosts := ""
+	if homeErr == nil && home != "" {
+		userKnownHosts = filepath.Join(home, ".ssh", "known_hosts")
+	}
+	managedKnownHosts := filepath.Join(config.Dir(), "known_hosts")
+	hostKeyCallback := TOFUHostKeyCallback(managedKnownHosts, userKnownHosts, cfg.ExpectedFingerprint)
+
+	user := strings.TrimSpace(cfg.User)
+	if user == "" {
+		user = "root"
 	}
 
 	sshConfig := &ssh.ClientConfig{
-		User:            cfg.User,
+		User:            user,
 		Auth:            authMethods,
 		HostKeyCallback: hostKeyCallback,
 		Timeout:         10 * time.Second,
@@ -107,16 +125,16 @@ func authFromKeyFile(path string) (ssh.AuthMethod, error) {
 	return ssh.PublicKeys(signer), nil
 }
 
-// authFromAgent 从 SSH Agent 获取认证
-func authFromAgent() (ssh.AuthMethod, error) {
+// authFromAgent 从 SSH Agent 获取认证，返回需在拨号完成后关闭的连接句柄。
+func authFromAgent() (ssh.AuthMethod, io.Closer, error) {
 	sock := os.Getenv("SSH_AUTH_SOCK")
 	if sock == "" {
-		return nil, fmt.Errorf("SSH_AUTH_SOCK 未设置")
+		return nil, nil, fmt.Errorf("SSH_AUTH_SOCK 未设置")
 	}
 	conn, err := net.Dial("unix", sock)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	agentClient := agent.NewClient(conn)
-	return ssh.PublicKeysCallback(agentClient.Signers), nil
+	return ssh.PublicKeysCallback(agentClient.Signers), conn, nil
 }

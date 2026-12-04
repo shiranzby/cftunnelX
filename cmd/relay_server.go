@@ -45,15 +45,20 @@ var relayServerStatusCmd = &cobra.Command{
 	RunE:  runRelayServerStatus,
 }
 
-func randomToken() string {
+func randomToken() (string, error) {
 	b := make([]byte, 16)
-	rand.Read(b)
-	return hex.EncodeToString(b)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("生成随机 token 失败: %w", err)
+	}
+	return hex.EncodeToString(b), nil
 }
 
 func runRelayServerInstall(cmd *cobra.Command, args []string) error {
 	if runtime.GOOS != "linux" {
 		return fmt.Errorf("服务端安装仅支持 Linux，当前平台: %s", runtime.GOOS)
+	}
+	if relayServerPort < 1 || relayServerPort > 65535 {
+		return fmt.Errorf("无效端口号 %d（应为 1-65535）", relayServerPort)
 	}
 
 	// 下载 frps
@@ -62,22 +67,47 @@ func runRelayServerInstall(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	// 复制到 /usr/local/bin
+	// 原子复制到 /usr/local/bin（避免覆盖运行中的二进制时报 ETXTBSY）
 	destBin := "/usr/local/bin/frps"
 	input, err := os.ReadFile(binPath)
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(destBin, input, 0755); err != nil {
+	tmpFile, err := os.CreateTemp("/usr/local/bin", ".frps-tmp-*")
+	if err != nil {
 		return fmt.Errorf("复制 frps 到 %s 失败（需要 sudo？）: %w", destBin, err)
+	}
+	tmpPath := tmpFile.Name()
+	if _, err := tmpFile.Write(input); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("写入临时文件失败: %w", err)
+	}
+	if err := tmpFile.Chmod(0755); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("设置 frps 权限失败: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, destBin); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("安装 frps 到 %s 失败（需要 sudo？）: %w", destBin, err)
 	}
 
 	// 生成 token
-	token := randomToken()
+	token, err := randomToken()
+	if err != nil {
+		return err
+	}
 
 	// 写配置文件
 	configDir := "/etc/frps"
-	os.MkdirAll(configDir, 0755)
+	if err := os.MkdirAll(configDir, 0755); err != nil {
+		return fmt.Errorf("创建配置目录失败: %w", err)
+	}
 	configPath := configDir + "/frps.toml"
 	configContent := fmt.Sprintf("bindPort = %d\nauth.token = %q\n", relayServerPort, token)
 	if err := os.WriteFile(configPath, []byte(configContent), 0600); err != nil {
@@ -123,10 +153,16 @@ func runRelayServerUninstall(cmd *cobra.Command, args []string) error {
 	if runtime.GOOS != "linux" {
 		return fmt.Errorf("服务端卸载仅支持 Linux，当前平台: %s", runtime.GOOS)
 	}
-	exec.Command("systemctl", "disable", "--now", "frps").Run()
-	os.Remove("/etc/systemd/system/frps.service")
-	os.Remove("/usr/local/bin/frps")
-	os.RemoveAll("/etc/frps")
+	_ = exec.Command("systemctl", "disable", "--now", "frps").Run()
+	for _, p := range []string{"/etc/systemd/system/frps.service", "/usr/local/bin/frps"} {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("删除 %s 失败（需要 sudo？）: %w", p, err)
+		}
+	}
+	if err := os.RemoveAll("/etc/frps"); err != nil {
+		return fmt.Errorf("删除 /etc/frps 失败（需要 sudo？）: %w", err)
+	}
+	_ = exec.Command("systemctl", "daemon-reload").Run()
 	fmt.Println("✓ frps 服务端已卸载")
 	return nil
 }

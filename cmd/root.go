@@ -11,7 +11,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var Version = "v4.93.3"
+var Version = "v5.0.0"
 
 var rootCmd = &cobra.Command{
 	Use:     "cftunnelX",
@@ -85,7 +85,7 @@ func startWebUI(port string, openBrowser bool) {
 	writeLog("cftunnelX %s 启动中... (GUI模式: %v)", Version, isWindowsGUI)
 
 	server := web.NewServer(cfg, port, Version)
-	if openBrowser {
+	if openBrowser && !web.IsHeadless() {
 		url := fmt.Sprintf("http://localhost:%s", port)
 		go server.OpenBrowser(url)
 	}

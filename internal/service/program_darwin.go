@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 )
 
@@ -61,7 +60,7 @@ func InstallProgram(p Program) error {
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>` + programLabel(p.Name) + `</string>
+    <string>` + xmlEscape(programLabel(p.Name)) + `</string>
     <key>ProgramArguments</key>
     <array>
 ` + args.String() + `    </array>
@@ -79,7 +78,8 @@ func InstallProgram(p Program) error {
 </plist>
 `
 	plistPath := programPlistPath(p.Name)
-	if err := os.WriteFile(plistPath, []byte(plist), 0644); err != nil {
+	exec.Command("launchctl", "bootout", "system/"+programLabel(p.Name)).Run()
+	if err := os.WriteFile(plistPath, []byte(plist), 0600); err != nil {
 		return fmt.Errorf("写入 LaunchDaemon 失败（需要 root）: %w", err)
 	}
 	return bootstrap(plistPath)
@@ -110,19 +110,12 @@ func ProgramStatus(name string) (bool, bool) {
 		return false, false
 	}
 	installed := true
-	out, err := exec.Command("launchctl", "list", programLabel(name)).Output()
-	if err != nil {
-		return installed, false
+	label := programLabel(name)
+	if out, err := exec.Command("launchctl", "print", "system/"+label).Output(); err == nil {
+		return installed, parseLaunchdRunning(string(out))
 	}
-	for _, line := range strings.Split(string(out), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
-			continue
-		}
-		// launchctl list 输出首列为 PID，"-" 表示当前未运行
-		if pid, convErr := strconv.Atoi(fields[0]); convErr == nil && pid > 0 {
-			return installed, true
-		}
+	if out, err := exec.Command("launchctl", "list", label).Output(); err == nil {
+		return installed, parseLaunchdRunning(string(out))
 	}
 	return installed, false
 }

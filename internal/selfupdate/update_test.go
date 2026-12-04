@@ -5,6 +5,8 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"testing"
 )
 
@@ -93,5 +95,35 @@ func TestExtractMissing(t *testing.T) {
 
 	if _, err := extractTarGz(bytes.NewReader(buf.Bytes())); err == nil {
 		t.Error("tar.gz 不含 cftunnelX 时应返回错误")
+	}
+}
+
+func TestParseAndVerifyChecksums(t *testing.T) {
+	payload := []byte("sample-release-archive")
+	sum := sha256.Sum256(payload)
+	hexSum := hex.EncodeToString(sum[:])
+
+	raw := "# sha256 checksums\n" +
+		hexSum + "  cftunnelX_linux_amd64.tar.gz\n" +
+		hexSum + " *./cftunnelX_windows_amd64.zip\n" +
+		"invalid-line\n"
+	parsed := ParseChecksums(raw)
+	if parsed["cftunnelX_linux_amd64.tar.gz"] != hexSum {
+		t.Fatalf("未正确解析 linux 校验和: %+v", parsed)
+	}
+	if parsed["cftunnelX_windows_amd64.zip"] != hexSum {
+		t.Fatalf("未正确解析 windows 校验和: %+v", parsed)
+	}
+	if err := VerifySHA256(payload, hexSum); err != nil {
+		t.Fatalf("正确校验和不应报错: %v", err)
+	}
+	if err := VerifySHA256([]byte("tampered"), hexSum); err == nil {
+		t.Fatal("篡改内容必须校验失败")
+	}
+	if !isValidExecutableHeader([]byte{0x7f, 'E', 'L', 'F', 0x02}) || !isValidExecutableHeader([]byte{'M', 'Z', 0x90, 0x00}) {
+		t.Fatal("合法 ELF/PE 魔数应通过校验")
+	}
+	if isValidExecutableHeader([]byte("<html>error page</html>")) {
+		t.Fatal("HTML 页面不应通过可执行文件魔数校验")
 	}
 }

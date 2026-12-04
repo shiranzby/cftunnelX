@@ -45,7 +45,10 @@ var upCmd = &cobra.Command{
 		// 顺序不能反：先把代理解析起来，再推送 ingress，
 		// 否则会出现「ingress 已指向代理端口、代理却还没起」的窗口。
 		if _, err := daemon.StartAuthProxies(cfg); err != nil {
-			return fmt.Errorf("鉴权代理未就绪: %w", err)
+			if !allowAuthBypass {
+				return fmt.Errorf("鉴权代理未就绪: %w", err)
+			}
+			fmt.Fprintf(os.Stderr, "警告: 鉴权代理启动失败（已启用 --allow-auth-bypass，将继续启动）: %v\n", err)
 		}
 		if gaps := ingress.CheckAuthProxies(cfg); len(gaps) > 0 {
 			if !allowAuthBypass {
@@ -71,21 +74,35 @@ var upCmd = &cobra.Command{
 		// 统一走 internal/ingress —— 这是全项目唯一生成 ingress 的地方，
 		// 会为鉴权路由自动换成代理端口。
 		if len(tunnel.Routes) > 0 {
+			hasAuth := false
+			for _, r := range tunnel.Routes {
+				if r.AuthEnabled() {
+					hasAuth = true
+					break
+				}
+			}
 			opts := ingress.Options{BypassAuth: allowAuthBypass}
 			if err := ingress.PushWith(context.Background(), cfg, tunnel.ID, opts); err != nil {
+				if hasAuth && !allowAuthBypass {
+					return fmt.Errorf("同步含鉴权路由的 ingress 失败，为避免远端旧配置绕过认证已中止启动: %w", err)
+				}
 				fmt.Printf("警告: 同步 ingress 失败: %v（将使用远端现有配置）\n", err)
 			} else {
 				fmt.Println("ingress 配置已同步")
 			}
 		}
 
-		// 自动检查更新（非阻塞，仅提示）
+		// 自动检查更新（异步非阻塞，与 WaitTunnelStable 并行，不拖慢启动）
+		var updateCh chan string
 		if cfg.SelfUpdate.AutoCheck {
-			if latest, err := selfupdate.LatestVersion(); err == nil {
-				if latest != "v"+Version && latest != Version {
-					fmt.Printf("发现新版本: %s → %s (运行 cftunnelX update 更新)\n", Version, latest)
+			updateCh = make(chan string, 1)
+			go func() {
+				if latest, err := selfupdate.LatestVersion(); err == nil {
+					if latest != "v"+Version && latest != Version {
+						updateCh <- latest
+					}
 				}
-			}
+			}()
 		}
 
 		if err := daemon.StartTunnel(tunnel.ID, tunnel.Token); err != nil {
@@ -98,6 +115,13 @@ var upCmd = &cobra.Command{
 		// 用户只会看到"已启动"，而隧道实际不通。
 		if err := daemon.WaitTunnelStable(tunnel.ID, 6*time.Second); err != nil {
 			return err
+		}
+		if updateCh != nil {
+			select {
+			case latest := <-updateCh:
+				fmt.Printf("发现新版本: %s → %s (运行 cftunnelX update 更新)\n", Version, latest)
+			default:
+			}
 		}
 		fmt.Println("隧道已稳定运行")
 		return nil

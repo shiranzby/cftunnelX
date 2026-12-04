@@ -1,4 +1,4 @@
-name: Build
+name: CI & Release
 
 on:
   push:
@@ -11,9 +11,45 @@ permissions:
   contents: write
   packages: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
+  quality-gate:
+    name: Quality & Security Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: true
+      - name: Go vet
+        run: go vet ./internal/... ./cmd/...
+      - name: Go test (race detector)
+        run: go test -race -count=1 ./...
+      - name: Desktop client unit tests
+        working-directory: desktop-client
+        run: go test -count=1 app.go app_test.go process_other.go
+      - name: Shell script syntax check
+        run: |
+          sh -n install-relay.sh scripts/tunnel-health.sh scripts/pack-openwrt-ipk.sh
+          bash -n install.sh
+      - name: Vulnerability scan (govulncheck)
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
+      - name: Secret & private key leak check
+        run: |
+          if git grep -nE 'BEGIN (RSA |EC |OPENSSH |DSA )?PRIVATE KEY' -- ':!.github/workflows/*'; then
+            echo "ERROR: Private key material detected in repository!" >&2
+            exit 1
+          fi
+
   cli:
     name: CLI ${{ matrix.goos }}-${{ matrix.goarch }}
+    needs: [quality-gate]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -22,6 +58,10 @@ jobs:
           - runner: windows-latest
             goos: windows
             goarch: amd64
+            ext: .exe
+          - runner: windows-latest
+            goos: windows
+            goarch: arm64
             ext: .exe
           - runner: ubuntu-latest
             goos: linux
@@ -45,8 +85,6 @@ jobs:
         with:
           go-version: stable
           cache: true
-      - name: Test
-        run: go test ./...
       - name: Build CLI
         shell: bash
         env:
@@ -56,10 +94,9 @@ jobs:
         run: |
           mkdir -p dist
           VERSION="${GITHUB_REF_NAME:-dev}"
-          go build -buildvcs=false -ldflags "-s -w -X github.com/shiranzby/cftunnelX/cmd.Version=${VERSION}" -o "dist/cftunnelX-${VERSION}-${GOOS}-${GOARCH}${{ matrix.ext }}" .
+          go build -buildvcs=false -trimpath -ldflags "-s -w -X github.com/shiranzby/cftunnelX/cmd.Version=${VERSION}" -o "dist/cftunnelX-${VERSION}-${GOOS}-${GOARCH}${{ matrix.ext }}" .
       # 打包成 install.sh / install.ps1 / cftunnelX update 所期望的归档命名：
       #   cftunnelX_<os>_<arch>.tar.gz （windows 为 .zip，内含 cftunnelX[.exe]）
-      # 归档内条目名必须是裸文件名，自更新的解包逻辑按该名称匹配。
       - name: Package release archive (unix)
         if: startsWith(github.ref, 'refs/tags/') && matrix.goos != 'windows'
         shell: bash
@@ -76,25 +113,24 @@ jobs:
       - name: Package release archive (windows)
         if: startsWith(github.ref, 'refs/tags/') && matrix.goos == 'windows'
         shell: pwsh
+        env:
+          GOARCH: ${{ matrix.goarch }}
         run: |
           $ErrorActionPreference = "Stop"
           $version = $env:GITHUB_REF_NAME
+          $arch = $env:GOARCH
           New-Item -ItemType Directory -Force pkg | Out-Null
-          Copy-Item "dist/cftunnelX-$version-windows-amd64.exe" "pkg/cftunnelX.exe"
-          Compress-Archive -Path "pkg/cftunnelX.exe" -DestinationPath "dist/cftunnelX_windows_amd64.zip" -Force
-          Get-Item "dist/cftunnelX_windows_amd64.zip" | Select-Object Name, Length
+          Copy-Item "dist/cftunnelX-$version-windows-$arch.exe" "pkg/cftunnelX.exe"
+          Compress-Archive -Path "pkg/cftunnelX.exe" -DestinationPath "dist/cftunnelX_windows_$arch.zip" -Force
+          Get-Item "dist/cftunnelX_windows_$arch.zip" | Select-Object Name, Length
       - uses: actions/upload-artifact@v4
         with:
-          name: cftunnelX-cli-${{ matrix.goos }}-${{ matrix.goarch }}
+          name: release-cli-${{ matrix.goos }}-${{ matrix.goarch }}
           path: dist/*
-      - name: Upload CLI to Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*
 
   windows-gui:
     name: Windows browser GUI
+    needs: [quality-gate]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -105,21 +141,18 @@ jobs:
       - name: Build Windows GUI
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force dist | Out-Null
           $version = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "dev" }
-          go build -buildvcs=false -ldflags "-s -w -H=windowsgui -X github.com/shiranzby/cftunnelX/cmd.Version=$version" -o "dist/cftunnelX-$version-windows-gui.exe" .
+          go build -buildvcs=false -trimpath -ldflags "-s -w -H=windowsgui -X github.com/shiranzby/cftunnelX/cmd.Version=$version" -o "dist/cftunnelX-$version-windows-gui.exe" .
       - uses: actions/upload-artifact@v4
         with:
-          name: cftunnelX-windows-browser-gui
+          name: release-windows-gui
           path: dist/*
-      - name: Upload Windows GUI to Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*
 
   windows-portable:
     name: Windows portable
+    needs: [quality-gate]
     runs-on: windows-latest
     if: startsWith(github.ref, 'refs/tags/')
     steps:
@@ -138,35 +171,25 @@ jobs:
       - name: Install frontend dependencies
         working-directory: desktop-client/frontend
         run: npm ci
-      - name: Cache cloudflared
-        id: cache-cloudflared
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}\cloudflared\cloudflared.exe
-          key: cloudflared-windows-amd64-2026.6.1
       - name: Build portable package
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $version = $env:GITHUB_REF_NAME
           New-Item -ItemType Directory -Force dist | Out-Null
-          go build -buildvcs=false -ldflags "-s -w -H=windowsgui -X github.com/shiranzby/cftunnelX/cmd.Version=$version" -o "dist/cftunnelX-$version.exe" .
-          go build -buildvcs=false -ldflags "-s -w -X github.com/shiranzby/cftunnelX/cmd.Version=$version" -o "dist/cftunnelX-$version-cli.exe" .
+          go build -buildvcs=false -trimpath -ldflags "-s -w -H=windowsgui -X github.com/shiranzby/cftunnelX/cmd.Version=$version" -o "dist/cftunnelX-$version.exe" .
+          go build -buildvcs=false -trimpath -ldflags "-s -w -X github.com/shiranzby/cftunnelX/cmd.Version=$version" -o "dist/cftunnelX-$version-cli.exe" .
           Push-Location desktop-client
           wails build -clean
           Pop-Location
 
-          $cloudflaredVersion = "2026.6.1"
-          $cloudflaredZip = "cloudflared-windows-amd64.exe"
-          $cloudflaredUrl = "https://github.com/cloudflare/cloudflared/releases/download/$cloudflaredVersion/$cloudflaredZip"
+          $cloudflaredUrl = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
           $cacheDir = Join-Path $env:RUNNER_TEMP "cloudflared"
           New-Item -ItemType Directory -Force $cacheDir | Out-Null
           $cloudflaredPath = Join-Path $cacheDir "cloudflared.exe"
-          if (-not (Test-Path $cloudflaredPath)) {
-            Invoke-WebRequest -Uri $cloudflaredUrl -OutFile $cloudflaredPath
-          }
+          Invoke-WebRequest -Uri $cloudflaredUrl -OutFile $cloudflaredPath
           $versionText = & $cloudflaredPath version
-          if ($versionText -notmatch $cloudflaredVersion) {
+          if ($LASTEXITCODE -ne 0) {
             throw "cloudflared version check failed: $versionText"
           }
 
@@ -183,27 +206,24 @@ jobs:
           Copy-Item LICENSE (Join-Path $portableRoot "LICENSE") -ErrorAction SilentlyContinue
           if (Test-Path "internal\web\static\logo.png") { Copy-Item "internal\web\static\logo.png" (Join-Path $portableRoot "logo.png") }
           @"
-          cftunnelX Windows Portable
+          cftunnelX Windows Portable ($version)
 
           - cftunnelX.exe: 浏览器 GUI 双击版
           - cftunnelX-desktop.exe: Wails 桌面客户端
           - cftunnelX-cli.exe: CLI 版本
           - config/: 本目录下的配置文件
-          - config/bin/cloudflared.exe: 内置 cloudflared $cloudflaredVersion
+          - config/bin/cloudflared.exe: 内置 cloudflared ($versionText)
           - log/: 本目录下的日志文件
           "@ | Set-Content -Path (Join-Path $portableRoot "PORTABLE-README.txt") -Encoding UTF8
           Compress-Archive -Path $portableRoot -DestinationPath "dist\cftunnelX-$version-windows-portable.zip" -Force
       - uses: actions/upload-artifact@v4
         with:
-          name: cftunnelX-windows-portable
+          name: release-windows-portable
           path: dist/*windows-portable.zip
-      - name: Upload portable to Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*windows-portable.zip
 
   wails:
     name: Wails ${{ matrix.os }}
+    needs: [quality-gate]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -211,13 +231,10 @@ jobs:
         include:
           - os: windows
             runner: windows-latest
-            artifact: desktop-client/build/bin/cftunnelX-desktop.exe
           - os: linux
             runner: ubuntu-22.04
-            artifact: desktop-client/build/bin/cftunnelX-desktop
           - os: macos
             runner: macos-latest
-            artifact: desktop-client/build/bin/*
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -242,50 +259,31 @@ jobs:
       - name: Build Wails desktop
         working-directory: desktop-client
         run: wails build -clean
+      - name: Package Wails artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p wails-dist
+          VERSION="${GITHUB_REF_NAME:-dev}"
+          case "${{ matrix.os }}" in
+            windows)
+              cp desktop-client/build/bin/cftunnelX-desktop.exe "wails-dist/cftunnelX-${VERSION}-desktop-windows.exe"
+              ;;
+            linux)
+              cp desktop-client/build/bin/cftunnelX-desktop "wails-dist/cftunnelX-${VERSION}-desktop-linux"
+              ;;
+            macos)
+              (cd desktop-client/build/bin && zip -r "../../../wails-dist/cftunnelX-${VERSION}-desktop-macos.zip" .)
+              ;;
+          esac
       - uses: actions/upload-artifact@v4
         with:
-          name: cftunnelX-wails-${{ matrix.os }}
-          path: ${{ matrix.artifact }}
-      - name: Upload Wails desktop to Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: ${{ matrix.artifact }}
-
-  docker:
-    name: Docker multi-arch
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - name: Docker metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository_owner }}/cftunnelx
-          tags: |
-            type=ref,event=branch
-            type=ref,event=tag
-            type=raw,value=latest,enable={{is_default_branch}}
-      - name: Login to GHCR
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and optionally push image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          name: release-wails-${{ matrix.os }}
+          path: wails-dist/*
 
   openwrt-ipk:
     name: OpenWrt IPK ${{ matrix.goarch }}${{ matrix.goarm }}
+    needs: [quality-gate]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -334,10 +332,65 @@ jobs:
           scripts/pack-openwrt-ipk.sh "$VERSION" "${{ matrix.pkgarch }}" build/openwrt/cftunnelX "dist"
       - uses: actions/upload-artifact@v4
         with:
-          name: cftunnelX-openwrt-${{ matrix.pkgarch }}
+          name: release-openwrt-${{ matrix.pkgarch }}
           path: dist/*.ipk
-      - name: Upload OpenWrt IPK to Release
-        if: startsWith(github.ref, 'refs/tags/')
+
+  docker:
+    name: Docker multi-arch
+    needs: [quality-gate]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/cftunnelx
+          tags: |
+            type=ref,event=branch
+            type=ref,event=tag
+            type=raw,value=latest,enable={{is_default_branch}}
+      - name: Login to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and optionally push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  release:
+    name: Publish GitHub Release & Checksums
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [cli, windows-gui, windows-portable, wails, openwrt-ipk]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA-256 checksums.txt
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          ls -la
+          sha256sum $(find . -maxdepth 1 -type f ! -name 'checksums.txt' -printf '%f\n' | sort) > checksums.txt
+          cat checksums.txt
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/*.ipk
+          generate_release_notes: true
+          files: release-assets/*

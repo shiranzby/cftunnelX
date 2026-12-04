@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # tunnel-health.sh —— 读取 cftunnelX 内置探测器得出的隧道健康态
 #
 # 输出单个 token（与既有外部监控的词表保持一致，便于平滑替换）：
@@ -25,9 +25,19 @@
 set -u
 
 PORT="${CFTUNNEL_WEB_PORT:-7860}"
+case "$PORT" in
+    ''|*[!0-9]*) echo "UNKNOWN"; exit 0 ;;
+esac
 URL="http://127.0.0.1:${PORT}/api/status"
 
-resp=$(curl -s --max-time 8 "$URL" 2>/dev/null)
+resp=""
+if command -v curl >/dev/null 2>&1; then
+    resp=$(curl -s --max-time 8 "$URL" 2>/dev/null || true)
+elif command -v wget >/dev/null 2>&1; then
+    resp=$(wget -q -T 8 -O - "$URL" 2>/dev/null || true)
+elif command -v uclient-fetch >/dev/null 2>&1; then
+    resp=$(uclient-fetch -q -T 8 -O - "$URL" 2>/dev/null || true)
+fi
 if [ -z "$resp" ]; then
     echo "UNKNOWN"
     exit 0

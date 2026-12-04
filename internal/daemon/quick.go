@@ -8,7 +8,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -32,11 +31,12 @@ func quickConfigPath() string {
 var (
 	quickState struct {
 		sync.Mutex
-		cmd       *exec.Cmd
-		url       string
-		running   bool
-		port      string // 保活用：记住端口
-		stopWatch bool   // 停止 watchdog 标志
+		cmd     *exec.Cmd
+		url     string
+		running bool
+		port    string        // 保活用：记住端口
+		stopCh  chan struct{} // 关闭以终止当前会话的 watchdog
+		doneCh  chan struct{} // 当前子进程 Wait 完成时关闭
 	}
 )
 
@@ -51,21 +51,14 @@ func QuickURL() string {
 func QuickRunning() bool {
 	quickState.Lock()
 	defer quickState.Unlock()
-	if !quickState.running || quickState.cmd == nil {
-		return false
-	}
-	if quickState.cmd.ProcessState != nil {
-		quickState.running = !quickState.cmd.ProcessState.Exited()
-		return quickState.running
-	}
-	return true
+	return quickState.running && quickState.cmd != nil
 }
 
 // QuickPID 免域名模式进程 PID
 func QuickPID() int {
 	quickState.Lock()
 	defer quickState.Unlock()
-	if quickState.cmd != nil && quickState.cmd.Process != nil {
+	if quickState.running && quickState.cmd != nil && quickState.cmd.Process != nil {
 		return quickState.cmd.Process.Pid
 	}
 	return 0
@@ -86,90 +79,93 @@ func StartQuickBackground(port string) (<-chan string, error) {
 		return nil, fmt.Errorf("cloudflared 隧道已在运行，请先停止")
 	}
 
+	stopCh := make(chan struct{})
 	quickState.Lock()
 	quickState.port = port
-	quickState.stopWatch = false
+	quickState.stopCh = stopCh
 	quickState.Unlock()
 
+	rawCh := make(chan string, 1)
 	urlCh := make(chan string, 1)
-	startQuickProcess(binPath, port, urlCh)
+	doneCh := startQuickProcess(binPath, port, rawCh)
 
-	// 启动 watchdog：进程退出后自动重启（最多重试 5 次，间隔 5 秒）
-	go func() {
-		retries := 0
-		for {
-			time.Sleep(3 * time.Second)
-			quickState.Lock()
-			stop := quickState.stopWatch
-			cmd := quickState.cmd
-			quickState.Unlock()
-			if stop {
-				return
-			}
-			// 进程已退出
-			if cmd == nil || (cmd.ProcessState != nil && cmd.ProcessState.Exited()) {
-				retries++
-				if retries > 5 {
-					logf("[watchdog] 免域名模式重启次数超限(5次)，停止保活")
-					return
-				}
-				quickState.Lock()
-				p := quickState.port
-				quickState.Unlock()
-				if p == "" {
-					return
-				}
-				logf("[watchdog] 免域名模式进程退出，5秒后重启(第%d次)...", retries)
-				time.Sleep(5 * time.Second)
-				// 检查是否已被手动停止
-				quickState.Lock()
-				stop2 := quickState.stopWatch
-				quickState.Unlock()
-				if stop2 {
-					return
-				}
-				ch := make(chan string, 1)
-				startQuickProcess(binPath, p, ch)
-				// 等待新 URL
-				go func() {
-					select {
-					case newURL := <-ch:
-						if newURL != "" {
-							quickState.Lock()
-							quickState.url = newURL
-							quickState.Unlock()
-							retries = 0 // 成功获取URL，重置重试计数器
-							logf("[watchdog] 免域名模式已重启: %s", newURL)
-						}
-					case <-time.After(30 * time.Second):
-					}
-				}()
-			}
-		}
-	}()
-
-	// 超时兜底：30 秒未获取 URL 视为失败
+	// 单一转发协程 + 30 秒超时兜底：避免超时协程与调用方争抢同一个 urlCh 导致死锁
 	go func() {
 		select {
-		case <-urlCh:
-			return
+		case u := <-rawCh:
+			urlCh <- u
+		case <-stopCh:
+			urlCh <- ""
 		case <-time.After(30 * time.Second):
-			select {
-			case urlCh <- "":
-			default:
-			}
+			urlCh <- ""
 		}
 	}()
+
+	// 启动 watchdog：监听进程退出事件后自动重启（最多重试 5 次，间隔 5 秒）
+	go func(curDone <-chan struct{}) {
+		retries := 0
+		for {
+			if curDone != nil {
+				select {
+				case <-stopCh:
+					return
+				case <-curDone:
+				}
+			}
+			select {
+			case <-stopCh:
+				return
+			default:
+			}
+
+			retries++
+			if retries > 5 {
+				logf("[watchdog] 免域名模式重启次数超限(5次)，停止保活")
+				return
+			}
+			quickState.Lock()
+			p := quickState.port
+			quickState.Unlock()
+			if p == "" {
+				return
+			}
+			logf("[watchdog] 免域名模式进程退出，5秒后重启(第%d次)...", retries)
+			select {
+			case <-stopCh:
+				return
+			case <-time.After(5 * time.Second):
+			}
+
+			ch := make(chan string, 1)
+			curDone = startQuickProcess(binPath, p, ch)
+			// 同步等待新 URL 或退出，避免并发写 retries 引发数据竞争
+			select {
+			case newURL := <-ch:
+				if newURL != "" {
+					quickState.Lock()
+					quickState.url = newURL
+					quickState.Unlock()
+					retries = 0
+					logf("[watchdog] 免域名模式已重启: %s", newURL)
+				}
+			case <-stopCh:
+				return
+			case <-curDone:
+			case <-time.After(30 * time.Second):
+			}
+		}
+	}(doneCh)
 
 	return urlCh, nil
 }
 
-// startQuickProcess 启动单个 cloudflared 进程
-func startQuickProcess(binPath, port string, urlCh chan<- string) {
+// startQuickProcess 启动单个 cloudflared 进程，返回进程退出后关闭的 doneCh。
+func startQuickProcess(binPath, port string, urlCh chan<- string) <-chan struct{} {
+	doneCh := make(chan struct{})
 	cfgPath := quickConfigPath()
-	// 127.0.0.1 而非 localhost：Linux 上 localhost 优先解析为 ::1，
-	// 服务只监听 IPv4 时会 connection refused，表现为 Cloudflare 502。
-	cmd := exec.Command(binPath, "tunnel", "--config", cfgPath, "--url", "http://127.0.0.1:"+port)
+	// 127.0.0.1 而非 localhost + --protocol http2（兼容 WSL1）
+	cmd := exec.Command(binPath, "tunnel", "--protocol", "http2", "--config", cfgPath, "--url", "http://127.0.0.1:"+port)
+	configureCommand(cmd)
 
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
@@ -177,15 +173,18 @@ func startQuickProcess(binPath, port string, urlCh chan<- string) {
 		case urlCh <- "":
 		default:
 		}
-		return
+		close(doneCh)
+		return doneCh
 	}
-	logFile, err := os.OpenFile(quickLogPath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	_ = os.MkdirAll(filepath.Dir(quickLogPath()), 0700)
+	logFile, err := os.OpenFile(quickLogPath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
 		select {
 		case urlCh <- "":
 		default:
 		}
-		return
+		close(doneCh)
+		return doneCh
 	}
 	cmd.Stdout = logFile
 
@@ -195,55 +194,72 @@ func startQuickProcess(binPath, port string, urlCh chan<- string) {
 		case urlCh <- "":
 		default:
 		}
-		return
+		close(doneCh)
+		return doneCh
 	}
 
 	quickState.Lock()
 	quickState.cmd = cmd
 	quickState.running = true
 	quickState.url = ""
+	quickState.doneCh = doneCh
 	quickState.Unlock()
 
-	os.WriteFile(quickPIDPath(), []byte(strconv.Itoa(cmd.Process.Pid)), 0600)
+	_ = writePIDFileAtomic(quickPIDPath(), cmd.Process.Pid)
 
-	// 后台扫描 stderr 提取 URL
+	// 后台扫描 stderr 提取 URL，并在 EOF 后 Wait 回收子进程（防止僵尸进程与 ProcessState 永为 nil）
 	go func() {
+		defer close(doneCh)
 		defer logFile.Close()
 		scanner := bufio.NewScanner(stderr)
 		for scanner.Scan() {
 			line := scanner.Text()
 			if strings.Contains(line, "trycloudflare.com") {
-				url := extractURL(line)
-				if url != "" {
+				u := extractURL(line)
+				if u != "" {
 					quickState.Lock()
-					quickState.url = url
+					quickState.url = u
 					quickState.Unlock()
 					select {
-					case urlCh <- url:
+					case urlCh <- u:
 					default:
 					}
 				}
 			}
 			fmt.Fprintln(logFile, line)
 		}
-		// 进程退出
+		_ = cmd.Wait()
 		quickState.Lock()
-		quickState.running = false
+		if quickState.cmd == cmd {
+			quickState.running = false
+			quickState.cmd = nil
+		}
 		quickState.Unlock()
 	}()
+
+	return doneCh
 }
 
 // StopQuick 停止免域名模式
 func StopQuick() error {
 	quickState.Lock()
-	quickState.stopWatch = true // 停止 watchdog
+	if quickState.stopCh != nil {
+		close(quickState.stopCh)
+		quickState.stopCh = nil
+	}
 	cmd := quickState.cmd
+	doneCh := quickState.doneCh
 	quickState.Unlock()
 
 	if cmd != nil && cmd.Process != nil {
 		stopChildProcess(cmd)
-		cmd.Process.Kill()
-		cmd.Wait()
+		_ = cmd.Process.Kill()
+		if doneCh != nil {
+			select {
+			case <-doneCh:
+			case <-time.After(3 * time.Second):
+			}
+		}
 	}
 
 	quickState.Lock()
@@ -251,6 +267,7 @@ func StopQuick() error {
 	quickState.running = false
 	quickState.url = ""
 	quickState.port = ""
+	quickState.doneCh = nil
 	quickState.Unlock()
 	os.Remove(quickPIDPath())
 	return nil
@@ -275,8 +292,8 @@ func StartQuick(port string) error {
 	}
 
 	cfgPath := quickConfigPath()
-	// 127.0.0.1 而非 localhost，原因同上（::1 回环导致 502）
-	cmd := exec.Command(binPath, "tunnel", "--config", cfgPath, "--url", "http://127.0.0.1:"+port)
+	// 127.0.0.1 而非 localhost + --protocol http2（兼容 WSL1）
+	cmd := exec.Command(binPath, "tunnel", "--protocol", "http2", "--config", cfgPath, "--url", "http://127.0.0.1:"+port)
 
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
@@ -292,6 +309,7 @@ func StartQuick(port string) error {
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt)
+	defer signal.Stop(sig)
 
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
@@ -360,8 +378,8 @@ func StartQuickWithAuth(port, username, password string) error {
 	fmt.Printf("鉴权代理已启动 127.0.0.1:%s → 127.0.0.1:%s\n", proxyPort, port)
 
 	cfgPath := quickConfigPath()
-	// 127.0.0.1 而非 localhost，原因同上（::1 回环导致 502）
-	cmd := exec.Command(binPath, "tunnel", "--config", cfgPath, "--url", "http://127.0.0.1:"+proxyPort)
+	// 127.0.0.1 而非 localhost + --protocol http2（兼容 WSL1）
+	cmd := exec.Command(binPath, "tunnel", "--protocol", "http2", "--config", cfgPath, "--url", "http://127.0.0.1:"+proxyPort)
 
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
@@ -377,6 +395,7 @@ func StartQuickWithAuth(port, username, password string) error {
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt)
+	defer signal.Stop(sig)
 
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()

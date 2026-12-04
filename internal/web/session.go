@@ -6,9 +6,12 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -98,106 +101,90 @@ func parseEntryLine(line string) (string, sessionEntry, bool) {
 	key := line[:tab]
 	rest := line[tab+1:]
 	var e sessionEntry
-	// 轻量解析：只取三个字符串/数字字段，避免为一个文件引入 JSON 依赖解析开销
-	if !parseEntryFields(rest, &e) {
+	if err := json.Unmarshal([]byte(rest), &e); err != nil {
+		return "", sessionEntry{}, false
+	}
+	if e.CredFP == "" || e.ExpiresAt <= 0 {
 		return "", sessionEntry{}, false
 	}
 	return key, e, true
 }
 
-// parseEntryFields 解析形如 {"username":"x","cred_fp":"y","expires_at":123}
-func parseEntryFields(s string, e *sessionEntry) bool {
-	fp := strings.Index(s, `"username":"`)
-	if fp < 0 {
-		return false
-	}
-	fp += len(`"username":"`)
-	fe := strings.IndexByte(s[fp:], '"')
-	if fe < 0 {
-		return false
-	}
-	e.Username = s[fp : fp+fe]
+const maxPersistedSessions = 64
 
-	cp := strings.Index(s, `"cred_fp":"`)
-	if cp < 0 {
-		return false
-	}
-	cp += len(`"cred_fp":"`)
-	ce := strings.IndexByte(s[cp:], '"')
-	if ce < 0 {
-		return false
-	}
-	e.CredFP = s[cp : cp+ce]
-
-	ep := strings.Index(s, `"expires_at":`)
-	if ep < 0 {
-		return false
-	}
-	ep += len(`"expires_at":`)
-	ee := ep
-	for ee < len(s) && s[ee] >= '0' && s[ee] <= '9' {
-		ee++
-	}
-	if ee == ep {
-		return false
-	}
-	n := int64(0)
-	for i := ep; i < ee; i++ {
-		n = n*10 + int64(s[i]-'0')
-	}
-	e.ExpiresAt = n
-	return true
-}
-
-// saveSessions 原子写入：先写临时文件再改名，避免进程中断留下半截文件。
+// saveSessions 原子写入：使用 encoding/json 安全序列化、先写临时文件再改名，
+// 避免特殊字符破坏文件格式或进程中断留下半截文件。
 func saveSessions(m map[string]sessionEntry) {
-	var sb strings.Builder
 	now := time.Now().Unix()
+	type kv struct {
+		k string
+		v sessionEntry
+	}
+	items := make([]kv, 0, len(m))
 	for k, v := range m {
 		if v.ExpiresAt < now {
 			continue // 过期的不再落盘
 		}
-		sb.WriteString(k)
+		items = append(items, kv{k: k, v: v})
+	}
+	// 上限裁剪：保留最近过期的最多 maxPersistedSessions 条
+	if len(items) > maxPersistedSessions {
+		sort.Slice(items, func(i, j int) bool {
+			return items[i].v.ExpiresAt > items[j].v.ExpiresAt
+		})
+		items = items[:maxPersistedSessions]
+	}
+
+	var sb strings.Builder
+	for _, it := range items {
+		encoded, err := json.Marshal(it.v)
+		if err != nil {
+			continue
+		}
+		sb.WriteString(it.k)
 		sb.WriteByte('\t')
-		sb.WriteString(`{"username":"` + v.Username + `","cred_fp":"` + v.CredFP + `","expires_at":` + itoa(v.ExpiresAt) + "}\n")
+		sb.Write(encoded)
+		sb.WriteByte('\n')
 	}
 	p := sessionStorePath()
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, []byte(sb.String()), 0o600); err != nil {
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return
 	}
-	_ = os.Rename(tmp, p)
+	tmp, err := os.CreateTemp(dir, "web_sessions-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if _, err := tmp.WriteString(sb.String()); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := os.Rename(tmpPath, p); err != nil {
+		_ = os.Remove(tmpPath)
+	}
 }
 
-// itoa 避免为一个转换引入 strconv 之外的依赖差异。
-func itoa(n int64) string {
-	if n == 0 {
-		return "0"
-	}
-	neg := n < 0
-	if neg {
-		n = -n
-	}
-	var buf [20]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
-	if neg {
-		i--
-		buf[i] = '-'
-	}
-	return string(buf[i:])
-}
-
-// newSessionToken 生成不可预测的随机会话令牌。
+// newSessionToken 生成不可预测的随机会话令牌（熵源失败时 fail-closed）。
 func newSessionToken() string {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
-		// 随机源失败时退化为时间派生值；这种情况极罕见
-		return hex.EncodeToString([]byte(time.Now().Format(time.RFC3339Nano)))
+		panic(fmt.Sprintf("web: crypto/rand.Read failed: %v", err))
 	}
 	return base64.RawURLEncoding.EncodeToString(b)
 }
@@ -279,13 +266,39 @@ func invalidateSessionsFor(username string) {
 	}
 }
 
+// revokeSessionToken 吊销单条会话（主动登出用）。
+func revokeSessionToken(token string) {
+	if token == "" {
+		return
+	}
+	sessionMu.Lock()
+	defer sessionMu.Unlock()
+	m := loadSessions()
+	key := sessionHash(token)
+	if _, ok := m[key]; ok {
+		delete(m, key)
+		saveSessions(m)
+	}
+}
+
+func isHTTPSRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+}
+
 // setSessionCookie 下发会话 Cookie。
-func setSessionCookie(w http.ResponseWriter, token string) {
+func setSessionCookie(w http.ResponseWriter, r *http.Request, token string) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   isHTTPSRequest(r),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   int(sessionTTL.Seconds()),
 	})

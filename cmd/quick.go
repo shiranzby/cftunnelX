@@ -28,17 +28,25 @@ var quickCmd = &cobra.Command{
 	Long:  "无需 Cloudflare 账户、API Token 或域名，一条命令生成临时公网地址。\n适合临时分享、快速调试，Ctrl+C 退出后域名自动失效。",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
+		portNum, err := validatePortStr(args[0])
+		if err != nil {
+			return err
+		}
+		portStr := fmt.Sprintf("%d", portNum)
 		if quickRelay {
-			return relay.StartQuick(args[0], quickProto)
+			if quickAuth != "" {
+				return fmt.Errorf("--relay 模式暂不支持 --auth 密码保护，请移除 --relay 或在服务端配置鉴权")
+			}
+			return relay.StartQuick(portStr, quickProto)
 		}
 		if quickAuth != "" {
 			user, pass, err := parseAuth(quickAuth)
 			if err != nil {
 				return err
 			}
-			return daemon.StartQuickWithAuth(args[0], user, pass)
+			return daemon.StartQuickWithAuth(portStr, user, pass)
 		}
-		return daemon.StartQuick(args[0])
+		return daemon.StartQuick(portStr)
 	},
 }
 

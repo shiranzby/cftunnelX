@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"fmt"
+	"os"
 
 	"github.com/shiranzby/cftunnelX/internal/config"
 	"github.com/shiranzby/cftunnelX/internal/web"
@@ -11,12 +12,14 @@ import (
 var webPort string
 var webOpen bool
 var webHost string
+var webEnableTerminal bool
 
 func init() {
 	webCmd.Flags().StringVar(&webPort, "port", "", "Web UI 端口 (默认 7860)")
 	webCmd.Flags().StringVar(&webHost, "host", "",
 		"监听地址（默认自动：桌面环境 127.0.0.1，无图形界面的 Linux/OpenWrt 为 0.0.0.0）")
 	webCmd.Flags().BoolVar(&webOpen, "open", true, "自动打开浏览器（无图形界面环境会自动忽略）")
+	webCmd.Flags().BoolVar(&webEnableTerminal, "enable-terminal", false, "显式允许远程访问内置 Web 终端（默认仅本机可用）")
 	rootCmd.AddCommand(webCmd)
 }
 
@@ -61,6 +64,9 @@ var webCmd = &cobra.Command{
 
 		if webHost != "" {
 			web.SetListenHost(webHost)
+		}
+		if webEnableTerminal {
+			_ = os.Setenv("CFTUNNEL_ENABLE_TERMINAL", "1")
 		}
 
 		server := web.NewServer(cfg, port, Version)

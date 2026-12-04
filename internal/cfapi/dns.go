@@ -48,10 +48,11 @@ func IsDNSRecordNotFound(err error) bool {
 		strings.Contains(s, "404 Not Found")
 }
 
-// FindDNSRecord 查找指定域名的 DNS 记录
+// FindDNSRecord 查找指定域名的 CNAME DNS 记录（大小写不敏感，避免误改同名的 TXT/MX 记录）
 func (c *Client) FindDNSRecord(ctx context.Context, zoneID, name string) (string, error) {
 	records, err := c.api.DNS.Records.List(ctx, dns.RecordListParams{
 		ZoneID: cf.F(zoneID),
+		Type:   cf.F(dns.RecordListParamsTypeCNAME),
 		Name: cf.F(dns.RecordListParamsName{
 			Exact: cf.F(name),
 		}),
@@ -60,7 +61,7 @@ func (c *Client) FindDNSRecord(ctx context.Context, zoneID, name string) (string
 		return "", fmt.Errorf("查询 DNS 记录失败: %w", err)
 	}
 	for _, r := range records.Result {
-		if r.Name == name {
+		if strings.EqualFold(r.Name, name) {
 			return r.ID, nil
 		}
 	}

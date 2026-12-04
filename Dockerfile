@@ -13,7 +13,8 @@
 # =============================================================================
 FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS builder
 
-# TARGETARCH / TARGETOS 由 buildx 依据 --platform 自动注入（amd64、arm64、arm、386…）
+# TARGETARCH / TARGETOS / BUILDARCH 由 buildx 依据 --platform 自动注入（amd64、arm64、arm、386…）
+ARG BUILDARCH
 ARG TARGETARCH
 ARG TARGETOS
 
@@ -78,7 +79,11 @@ RUN set -eu; \
         exit 1; \
       fi; \
       chmod +x /out/bin/cloudflared; \
-      /out/bin/cloudflared --version; \
+      if [ "$TARGETARCH" = "$BUILDARCH" ]; then \
+        /out/bin/cloudflared --version; \
+      else \
+        echo "交叉构建 ($BUILDARCH -> $TARGETARCH)，跳过构建阶段执行 cloudflared --version"; \
+      fi; \
     fi
 
 RUN CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" \
@@ -93,7 +98,7 @@ RUN apk add --no-cache ca-certificates tzdata
 
 WORKDIR /app
 COPY --from=builder /out/cftunnelX /app/cftunnelX
-COPY --from=builder /out/bin/cloudflared /usr/local/bin/cloudflared
+COPY --from=builder /out/bin/ /usr/local/bin/
 
 RUN adduser -D -H -u 10001 cftunnelx \
  && mkdir -p /app/config /app/log \

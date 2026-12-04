@@ -2,7 +2,6 @@ package sshutil
 
 import (
 	"fmt"
-	"io"
 	"os"
 	"strings"
 
@@ -34,7 +33,7 @@ func RunCommandOutput(client *ssh.Client, command string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
-// RunScript 通过 stdin 传入多行脚本执行，实时回显
+// RunScript 通过 /bin/sh -s stdin 执行多行脚本，实时回显（避免交互式 login shell 干扰或非 POSIX shell 失败）
 func RunScript(client *ssh.Client, script string) error {
 	session, err := client.NewSession()
 	if err != nil {
@@ -44,18 +43,6 @@ func RunScript(client *ssh.Client, script string) error {
 
 	session.Stdout = os.Stdout
 	session.Stderr = os.Stderr
-
-	stdin, err := session.StdinPipe()
-	if err != nil {
-		return err
-	}
-
-	if err := session.Shell(); err != nil {
-		return err
-	}
-
-	io.WriteString(stdin, script+"\nexit $?\n")
-	stdin.Close()
-
-	return session.Wait()
+	session.Stdin = strings.NewReader(script)
+	return session.Run("/bin/sh -s")
 }

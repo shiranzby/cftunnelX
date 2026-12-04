@@ -238,7 +238,9 @@ func TestClassifyAPIError(t *testing.T) {
 		{"权限不足+边缘可达", errors.New("403 Forbidden"), true, HealthUnknown, "凭据或权限不足"},
 		{"权限不足+边缘不可达", errors.New("401 Unauthorized"), false, HealthUnknown, "凭据或权限不足"},
 		{"隧道已删除", errors.New("404 Not Found"), true, HealthUnknown, "不存在"},
-		{"超时+边缘可达→stalled", errors.New("dial tcp: i/o timeout"), true, HealthStalled, "edge_reachable=true"},
+		{"API限流+边缘可达→unknown", errors.New("429 Too Many Requests"), true, HealthUnknown, "限流"},
+		{"API限流+边缘不可达→unknown", errors.New("rate limit exceeded"), false, HealthUnknown, "限流"},
+		{"超时+边缘可达→unknown", errors.New("dial tcp: i/o timeout"), true, HealthUnknown, "edge_reachable=true"},
 		{"超时+边缘不可达→blocked", errors.New("dial tcp: i/o timeout"), false, HealthBlocked, "edge_reachable=false"},
 		{"DNS失败+边缘不可达→blocked", errors.New("no such host"), false, HealthBlocked, "edge_reachable=false"},
 	}
@@ -420,5 +422,52 @@ func TestApplyResetsStateSinceOnTransition(t *testing.T) {
 	m.apply("t1", HealthHealthy, 2, base.Add(60*time.Second), "")
 	if !m.entries["t1"].stateSince.After(base) {
 		t.Fatal("状态切换时应更新 stateSince")
+	}
+}
+
+// TestRateLimitNeverCountsAsStalled 验证 429 限流即使在边缘可达时也绝不判 stalled，
+// 避免在正常网络下误重启健康隧道。
+func TestRateLimitNeverCountsAsStalled(t *testing.T) {
+	res := classifyAPIError(errors.New("429 Too Many Requests"), true)
+	if res.state != HealthUnknown {
+		t.Fatalf("429 限流应判 unknown，实际 %q", res.state)
+	}
+	if !res.rateLimited {
+		t.Fatal("429 限流应标记 rateLimited=true")
+	}
+}
+
+// TestRateLimitBackoffWindow 验证触发限流后在退避窗口内跳过探测，到期后恢复。
+func TestRateLimitBackoffWindow(t *testing.T) {
+	m := newTestMonitor()
+	base := time.Now()
+
+	m.setRateLimitBackoff("t1", base)
+	if !m.inRateLimitBackoff("t1", base.Add(RateLimitBackoff/2)) {
+		t.Fatal("限流退避窗口内应跳过探测")
+	}
+	if m.inRateLimitBackoff("t1", base.Add(RateLimitBackoff)) {
+		t.Fatal("限流退避窗口到期后应恢复探测")
+	}
+}
+
+// TestMarkNotRunningResetsSettleGrace 验证隧道停止后再次启动时能重新获得完整的注册宽限，
+// 不会因为沿用上一轮的 graceUntil 而在刚启动 3 秒内被误杀。
+func TestMarkNotRunningResetsSettleGrace(t *testing.T) {
+	m := newTestMonitor()
+	t0 := time.Now()
+
+	// 第一轮启动并度过宽限
+	m.startGraceIfNeeded("t1", t0)
+	// 1 小时后隧道停止
+	m.markNotRunning("t1")
+
+	// 重新启动：应重新获得 RestartSettle 宽限
+	tRestart := t0.Add(time.Hour)
+	m.startGraceIfNeeded("t1", tRestart)
+	for i := 0; i < StalledConfirm+2; i++ {
+		if m.markStalled("t1", tRestart.Add(3*time.Second)) {
+			t.Fatal("隧道重新启动后的注册宽限期内不应触发重启")
+		}
 	}
 }

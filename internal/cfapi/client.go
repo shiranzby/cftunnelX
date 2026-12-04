@@ -3,6 +3,9 @@ package cfapi
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"strings"
+	"time"
 
 	cf "github.com/cloudflare/cloudflare-go/v6"
 	"github.com/cloudflare/cloudflare-go/v6/option"
@@ -16,10 +19,16 @@ type Client struct {
 }
 
 func New(apiToken, accountID string) *Client {
+	token := strings.TrimSpace(apiToken)
+	account := strings.TrimSpace(accountID)
+	httpClient := &http.Client{Timeout: 30 * time.Second}
 	return &Client{
-		api:       cf.NewClient(option.WithAPIToken(apiToken)),
-		apiToken:  apiToken,
-		accountID: accountID,
+		api: cf.NewClient(
+			option.WithAPIToken(token),
+			option.WithHTTPClient(httpClient),
+		),
+		apiToken:  token,
+		accountID: account,
 	}
 }
 

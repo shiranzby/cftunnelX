@@ -189,3 +189,54 @@ func TestBuildRulesForConfigCoversAllTunnels(t *testing.T) {
 		t.Fatal("另一条隧道里的鉴权路由代理未就绪时，配置级入口也必须报错")
 	}
 }
+
+// TestBuildRulesRejectsPartialAuth 仅配置了用户名或密码其中之一时必须 fail-closed 拒绝推送。
+func TestBuildRulesRejectsPartialAuth(t *testing.T) {
+	tun := tunnelWith(config.RouteConfig{
+		Name: "half-auth", Hostname: "half.example.com", Service: "http://127.0.0.1:5250",
+		Auth: &config.AuthProxy{Password: "only-pass"},
+	})
+	if _, err := BuildRules(tun); err == nil {
+		t.Fatal("鉴权凭据不完整时必须报错，不得静默直连源站")
+	}
+}
+
+// TestBuildRulesRejectsConflictingAuthProxyPort 两个不同源站共享同一鉴权代理端口时必须拒绝。
+func TestBuildRulesRejectsConflictingAuthProxyPort(t *testing.T) {
+	port := freePort(t)
+	stop := startRealProxy(t, port)
+	defer stop()
+
+	tun := tunnelWith(
+		config.RouteConfig{
+			Name: "a", Hostname: "a.example.com", Service: "http://127.0.0.1:5250",
+			Auth: &config.AuthProxy{Username: "u", Password: "p", ListenPort: port},
+		},
+		config.RouteConfig{
+			Name: "b", Hostname: "b.example.com", Service: "http://127.0.0.1:5260",
+			Auth: &config.AuthProxy{Username: "u", Password: "p", ListenPort: port},
+		},
+	)
+	if _, err := BuildRules(tun); err == nil {
+		t.Fatal("不同路由共用同一鉴权代理端口时必须报错")
+	}
+}
+
+// TestBuildRulesPropagatesOriginRequest 验证原生回源选项（如 no_tls_verify、http_host_header）正确透传。
+func TestBuildRulesPropagatesOriginRequest(t *testing.T) {
+	tun := tunnelWith(config.RouteConfig{
+		Name: "pve", Hostname: "pve.example.com", Service: "https://192.168.1.10:8006",
+		OriginRequest: &config.OriginRequestConfig{
+			NoTLSVerify:    true,
+			HTTPHostHeader: "pve.local",
+			ConnectTimeout: "15s",
+		},
+	})
+	rules, err := BuildRules(tun)
+	if err != nil {
+		t.Fatalf("BuildRules 失败: %v", err)
+	}
+	if len(rules) != 1 || rules[0].OriginRequest == nil || !rules[0].OriginRequest.NoTLSVerify || rules[0].OriginRequest.HTTPHostHeader != "pve.local" {
+		t.Fatalf("OriginRequest 未正确透传: %+v", rules)
+	}
+}

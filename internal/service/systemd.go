@@ -38,13 +38,43 @@ func (u systemdUnit) envPath() string {
 	return filepath.Join(etcDir, u.name+".env")
 }
 
-// quoteArgs 为每个参数加引号，避免路径含空格时 systemd 解析失败。
+// quoteArgs 为每个参数安全加引号，转义反斜杠、双引号与 systemd 的 % 说明符。
 func quoteArgs(args []string) string {
 	quoted := make([]string, 0, len(args))
 	for _, a := range args {
-		quoted = append(quoted, `"`+a+`"`)
+		esc := strings.ReplaceAll(a, `\`, `\\`)
+		esc = strings.ReplaceAll(esc, `"`, `\"`)
+		esc = strings.ReplaceAll(esc, `%`, `%%`)
+		quoted = append(quoted, `"`+esc+`"`)
 	}
 	return strings.Join(quoted, " ")
+}
+
+func containsLineBreak(s string) bool {
+	return strings.ContainsAny(s, "\r\n")
+}
+
+func (u systemdUnit) validate() error {
+	if !validServiceName(u.name) {
+		return fmt.Errorf("服务名称无效: %q", u.name)
+	}
+	if containsLineBreak(u.desc) || containsLineBreak(u.docURL) {
+		return fmt.Errorf("systemd 单元描述不能包含换行符")
+	}
+	for _, a := range u.exec {
+		if containsLineBreak(a) {
+			return fmt.Errorf("systemd 启动参数不能包含换行符")
+		}
+	}
+	for k, v := range u.env {
+		if !validEnvKey(k) {
+			return fmt.Errorf("环境变量名无效: %q", k)
+		}
+		if containsLineBreak(v) {
+			return fmt.Errorf("环境变量 %s 的值不能包含换行符", k)
+		}
+	}
+	return nil
 }
 
 func (u systemdUnit) render() string {
@@ -75,13 +105,21 @@ func (u systemdUnit) write() error {
 	if os.Geteuid() != 0 {
 		return fmt.Errorf("注册系统服务需要 root 权限，请使用 sudo 运行")
 	}
+	if err := u.validate(); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(etcDir, 0700); err != nil {
 		return fmt.Errorf("创建 %s 失败: %w", etcDir, err)
+	}
+	if err := os.MkdirAll("/var/log/cftunnelx", 0700); err != nil {
+		return fmt.Errorf("创建 /var/log/cftunnelx 失败: %w", err)
 	}
 	if len(u.env) > 0 {
 		var b strings.Builder
 		for k, v := range u.env {
-			b.WriteString(k + "=" + v + "\n")
+			esc := strings.ReplaceAll(v, `\`, `\\`)
+			esc = strings.ReplaceAll(esc, `"`, `\"`)
+			b.WriteString(k + `="` + esc + "\"\n")
 		}
 		if err := os.WriteFile(u.envPath(), []byte(b.String()), 0600); err != nil {
 			return fmt.Errorf("写入凭据文件失败: %w", err)
@@ -130,6 +168,7 @@ func (u systemdUnit) disableAndRemove() error {
 }
 
 func (u systemdUnit) status() (installed, running bool) {
+	activeUnit := u.name
 	if _, err := os.Stat(u.unitPath()); err == nil {
 		installed = true
 	}
@@ -137,12 +176,13 @@ func (u systemdUnit) status() (installed, running bool) {
 		for _, legacy := range legacyUnitNames[u.name] {
 			if _, err := os.Stat("/etc/systemd/system/" + legacy + ".service"); err == nil {
 				installed = true
+				activeUnit = legacy
 				break
 			}
 		}
 	}
 	if installed {
-		running = exec.Command("systemctl", "is-active", "--quiet", u.name).Run() == nil
+		running = exec.Command("systemctl", "is-active", "--quiet", activeUnit).Run() == nil
 	}
 	return installed, running
 }
@@ -164,14 +204,17 @@ func tunnelUnit(binPath string) systemdUnit {
 	}
 }
 
-// tunnelWrapperCommand 生成"先起鉴权代理、再 exec 隧道"的包装命令。
+// tunnelWrapperCommand 生成"后台起鉴权代理、再 exec 隧道"的包装命令。
 //
-// 用自身绝对路径而不是裸命令名：systemd 的 ExecStart 运行在精简 PATH 下，
-// 裸命令名在部分发行版上会找不到。
+// 注意 authproxy 是前台常驻进程，必须放后台（&），否则 sh -c 会永远阻塞在
+// authproxy 上、永远不会执行后续的 exec cloudflared。同时显式 mkdir -p /var/log/cftunnelx
+// 并使用 POSIX 单引号转义路径，保留 --protocol http2。
 func tunnelWrapperCommand(binPath string) string {
-	self := selfPath()
-	return self + " authproxy >>/var/log/cftunnelx/authproxy.log 2>&1 || true; " +
-		"exec " + binPath + " tunnel --protocol http2 run"
+	self := shellQuote(selfPath())
+	bin := shellQuote(binPath)
+	return "mkdir -p /var/log/cftunnelx; " +
+		self + " authproxy >>/var/log/cftunnelx/authproxy.log 2>&1 & " +
+		"exec " + bin + " tunnel --protocol http2 run"
 }
 
 // selfPath 返回当前可执行文件的绝对路径，失败时退回命令名。

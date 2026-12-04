@@ -38,13 +38,13 @@ func FrpcPath() string {
 	return filepath.Join(config.BinDir(), name)
 }
 
-// FrpsPath 返回 frps 二进制路径
+// FrpsPath 返回 frps 二进制路径（与 FrpcPath 一致，统一落在 config.BinDir()）
 func FrpsPath() string {
 	name := "frps"
 	if runtime.GOOS == "windows" {
 		name = "frps.exe"
 	}
-	return filepath.Join(config.Dir(), "bin", name)
+	return filepath.Join(config.BinDir(), name)
 }
 
 // EnsureFrpc 确保 frpc 已安装，未安装则自动下载
@@ -183,6 +183,9 @@ func downloadFrp(dest, binary string) error {
 		}
 
 		nameHint := url
+		if q := strings.IndexAny(nameHint, "?#"); q >= 0 {
+			nameHint = nameHint[:q]
+		}
 		if idx := strings.LastIndex(nameHint, "/"); idx >= 0 {
 			nameHint = nameHint[idx+1:]
 		}
@@ -198,16 +201,24 @@ func downloadFrp(dest, binary string) error {
 	return fmt.Errorf("所有下载源均失败，最后错误: %w", lastErr)
 }
 
+const maxFrpArchiveSize = 100 << 20 // 100 MiB 上限，防止解压炸弹
+
 // extractFrpBinary 从压缩包中提取指定二进制文件
 func extractFrpBinary(r io.Reader, dest, filename, binary string) error {
-	tmp := dest + ".download"
-	_ = os.Remove(tmp)
+	dir := filepath.Dir(dest)
+	tmpFile, err := os.CreateTemp(dir, ".frp-dl-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := tmpFile.Name()
+	_ = tmpFile.Close()
 	defer os.Remove(tmp)
-	var err error
+
+	limited := io.LimitReader(r, maxFrpArchiveSize+1)
 	if strings.HasSuffix(filename, ".zip") {
-		err = extractFrpZip(r, tmp, binary)
+		err = extractFrpZip(limited, tmp, binary)
 	} else {
-		err = extractFrpTgz(r, tmp, binary)
+		err = extractFrpTgz(limited, tmp, binary)
 	}
 	if err != nil {
 		return err
@@ -236,17 +247,27 @@ func extractFrpTgz(r io.Reader, dest, binary string) error {
 		if err != nil {
 			return fmt.Errorf("解压失败: %w", err)
 		}
-		if filepath.Base(hdr.Name) == target {
+		if hdr.Typeflag == tar.TypeReg && filepath.Base(hdr.Name) == target {
 			f, err := os.Create(dest)
 			if err != nil {
 				return err
 			}
-			defer f.Close()
-			if _, err := io.Copy(f, tr); err != nil {
+			n, err := io.Copy(f, io.LimitReader(tr, maxFrpArchiveSize+1))
+			if err != nil {
+				_ = f.Close()
+				return err
+			}
+			if n > maxFrpArchiveSize {
+				_ = f.Close()
+				return fmt.Errorf("%s 解压体积超过上限 (%d MiB)", binary, maxFrpArchiveSize>>20)
+			}
+			if err := f.Close(); err != nil {
 				return err
 			}
 			if runtime.GOOS != "windows" {
-				os.Chmod(dest, 0755)
+				if err := os.Chmod(dest, 0755); err != nil {
+					return err
+				}
 			}
 			return nil
 		}
@@ -262,11 +283,18 @@ func extractFrpZip(r io.Reader, dest, binary string) error {
 	defer os.Remove(tmp.Name())
 	defer tmp.Close()
 
-	if _, err := io.Copy(tmp, r); err != nil {
+	n, err := io.Copy(tmp, r)
+	if err != nil {
 		return err
 	}
+	if n > maxFrpArchiveSize {
+		return fmt.Errorf("frp zip 体积超过上限 (%d MiB)", maxFrpArchiveSize>>20)
+	}
 
-	stat, _ := tmp.Stat()
+	stat, err := tmp.Stat()
+	if err != nil {
+		return fmt.Errorf("读取 zip 临时文件信息失败: %w", err)
+	}
 	zr, err := zip.NewReader(tmp, stat.Size())
 	if err != nil {
 		return fmt.Errorf("解压 zip 失败: %w", err)
@@ -274,19 +302,27 @@ func extractFrpZip(r io.Reader, dest, binary string) error {
 
 	target := binary + ".exe"
 	for _, f := range zr.File {
-		if filepath.Base(f.Name) == target {
+		if !f.FileInfo().IsDir() && filepath.Base(f.Name) == target {
 			rc, err := f.Open()
 			if err != nil {
 				return err
 			}
-			defer rc.Close()
 			out, err := os.Create(dest)
 			if err != nil {
+				_ = rc.Close()
 				return err
 			}
-			defer out.Close()
-			_, err = io.Copy(out, rc)
-			return err
+			copied, err := io.Copy(out, io.LimitReader(rc, maxFrpArchiveSize+1))
+			_ = rc.Close()
+			if err != nil {
+				_ = out.Close()
+				return err
+			}
+			if copied > maxFrpArchiveSize {
+				_ = out.Close()
+				return fmt.Errorf("%s 解压体积超过上限 (%d MiB)", binary, maxFrpArchiveSize>>20)
+			}
+			return out.Close()
 		}
 	}
 	return fmt.Errorf("zip 中未找到 %s", target)

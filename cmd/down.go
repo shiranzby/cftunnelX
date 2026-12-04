@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"fmt"
+
 	"github.com/shiranzby/cftunnelX/internal/config"
 	"github.com/shiranzby/cftunnelX/internal/daemon"
 	"github.com/spf13/cobra"
@@ -19,15 +21,38 @@ var downCmd = &cobra.Command{
 			return err
 		}
 
-		// 先停鉴权代理常驻进程，再停隧道。
-		// 顺序与 up 相反：避免"隧道还活着但代理已死"的 502 窗口。
-		if err := daemon.StopAuthProxies(); err != nil {
-			return err
+		// 先停隧道，再按需停鉴权代理常驻进程：
+		// 避免"隧道还活着但代理已死"的 502 窗口，也避免代理停止失败阻塞停隧道。
+		var stopErr error
+		activeID := cfg.ActiveTunnelID()
+		if activeID != "" && daemon.RunningTunnel(activeID) {
+			stopErr = daemon.StopTunnel(activeID)
+		} else {
+			stopErr = daemon.Stop()
 		}
 
-		if id := cfg.ActiveTunnelID(); id != "" && daemon.RunningTunnel(id) {
-			return daemon.StopTunnel(id)
+		// 仅当不再有其他运行中的隧道依赖鉴权代理时，才停止鉴权代理进程。
+		otherNeedsAuth := false
+		for i := range cfg.Tunnels {
+			t := &cfg.Tunnels[i]
+			if t.ID == activeID || !daemon.RunningTunnel(t.ID) {
+				continue
+			}
+			for _, r := range t.Routes {
+				if r.AuthEnabled() {
+					otherNeedsAuth = true
+					break
+				}
+			}
+			if otherNeedsAuth {
+				break
+			}
 		}
-		return daemon.Stop()
+		if !otherNeedsAuth {
+			if err := daemon.StopAuthProxies(); err != nil && stopErr == nil {
+				stopErr = fmt.Errorf("隧道已停止，但停止鉴权代理失败: %w", err)
+			}
+		}
+		return stopErr
 	},
 }

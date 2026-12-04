@@ -13,6 +13,43 @@ import (
 // etcDir 系统级配置目录，与 config 包的 ModeSystem 路径保持一致。
 const etcDir = "/etc/cftunnelx"
 
+// shellQuote 使用 POSIX 单引号安全转义任意字符串，防止 shell 命令注入。
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func validServiceName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	return name != "." && name != ".."
+}
+
+func validEnvKey(k string) bool {
+	if k == "" {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		if i == 0 {
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
+				return false
+			}
+		} else if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
 // IsOpenWrt 判断当前是否为 OpenWrt 等使用 procd 的嵌入式系统。
 func IsOpenWrt() bool {
 	if _, err := os.Stat("/etc/openwrt_release"); err == nil {
@@ -59,7 +96,8 @@ func (p procdProgram) envPath() string {
 func (p procdProgram) script() string {
 	var envLines strings.Builder
 	if len(p.env) > 0 {
-		envLines.WriteString(fmt.Sprintf("\t[ -f \"%s\" ] && . \"%s\"\n", p.envPath(), p.envPath()))
+		ep := shellQuote(p.envPath())
+		envLines.WriteString(fmt.Sprintf("\t[ -f %s ] && . %s\n", ep, ep))
 	}
 
 	var envParams strings.Builder
@@ -67,9 +105,9 @@ func (p procdProgram) script() string {
 		envParams.WriteString(fmt.Sprintf("\tprocd_set_param env %s=\"$%s\"\n", k, k))
 	}
 
-	cmd := "\tprocd_set_param command \"" + p.prog + "\""
+	cmd := "\tprocd_set_param command " + shellQuote(p.prog)
 	for _, a := range p.args {
-		cmd += " \"" + a + "\""
+		cmd += " " + shellQuote(a)
 	}
 
 	logDir := p.logDir
@@ -86,7 +124,7 @@ STOP=10
 USE_PROCD=1
 
 start_service() {
-	mkdir -p ` + etcDir + ` ` + logDir + `
+	mkdir -p ` + shellQuote(etcDir) + ` ` + shellQuote(logDir) + `
 ` + envLines.String() + `
 	procd_open_instance
 ` + cmd + `
@@ -102,13 +140,21 @@ func (p procdProgram) install() error {
 	if os.Geteuid() != 0 {
 		return fmt.Errorf("注册系统服务需要 root 权限，请使用 sudo 运行")
 	}
+	if !validServiceName(p.name) {
+		return fmt.Errorf("服务名称无效: %q", p.name)
+	}
+	for k := range p.env {
+		if !validEnvKey(k) {
+			return fmt.Errorf("环境变量名无效: %q", k)
+		}
+	}
 	if err := os.MkdirAll(etcDir, 0700); err != nil {
 		return fmt.Errorf("创建 %s 失败: %w", etcDir, err)
 	}
 	if len(p.env) > 0 {
 		var b strings.Builder
 		for k, v := range p.env {
-			b.WriteString(k + "=" + v + "\n")
+			b.WriteString(k + "=" + shellQuote(v) + "\n")
 		}
 		if err := os.WriteFile(p.envPath(), []byte(b.String()), 0600); err != nil {
 			return fmt.Errorf("写入凭据文件失败: %w", err)
@@ -118,9 +164,9 @@ func (p procdProgram) install() error {
 		return fmt.Errorf("写入 %s 失败: %w", p.initPath(), err)
 	}
 
-	// 清理历史命名，避免新旧服务同时拉起同一进程
-	for _, legacy := range []string{"cftunnel", "cftunnelX-relay"} {
-		if legacy == p.name {
+	// 仅清理当前服务对应的历史命名，避免误删其他无关服务（如安装 relay 时误杀 tunnel）
+	for _, legacy := range legacyUnitNames[p.name] {
+		if legacy == p.name || !validServiceName(legacy) {
 			continue
 		}
 		legacyPath := "/etc/init.d/" + legacy
@@ -144,14 +190,27 @@ func (p procdProgram) uninstall() error {
 	if os.Geteuid() != 0 {
 		return fmt.Errorf("卸载系统服务需要 root 权限，请使用 sudo 运行")
 	}
-	if _, err := os.Stat(p.initPath()); err != nil {
-		return nil
+	if !validServiceName(p.name) {
+		return fmt.Errorf("服务名称无效: %q", p.name)
 	}
-	exec.Command(p.initPath(), "stop").Run()
-	exec.Command(p.initPath(), "disable").Run()
-	os.Remove(p.envPath())
-	if err := os.Remove(p.initPath()); err != nil && !os.IsNotExist(err) {
-		return err
+	if _, err := os.Stat(p.initPath()); err == nil {
+		exec.Command(p.initPath(), "stop").Run()
+		exec.Command(p.initPath(), "disable").Run()
+		os.Remove(p.envPath())
+		if err := os.Remove(p.initPath()); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	for _, legacy := range legacyUnitNames[p.name] {
+		if legacy == p.name || !validServiceName(legacy) {
+			continue
+		}
+		legacyPath := "/etc/init.d/" + legacy
+		if _, err := os.Stat(legacyPath); err == nil {
+			exec.Command(legacyPath, "stop").Run()
+			exec.Command(legacyPath, "disable").Run()
+			os.Remove(legacyPath)
+		}
 	}
 	return nil
 }
@@ -173,10 +232,13 @@ func (p procdProgram) status() (installed, running bool) {
 	if err := exec.Command(p.initPath(), "running").Run(); err == nil {
 		return true, true
 	}
-	// 回退：按进程名判断（prog 未知时查已知映射表）
-	name := filepath.Base(p.prog)
-	if name == "" || name == "unknown" {
-		name = knownPrograms[p.name]
+	// 回退：按进程名判断（优先用已知服务映射，避免 /bin/sh 包装器触发 pidof sh 误判）
+	name := knownPrograms[p.name]
+	if name == "" {
+		base := filepath.Base(p.prog)
+		if base != "" && base != "unknown" && base != "sh" && base != "ash" && base != "bash" {
+			name = base
+		}
 	}
 	if name == "" {
 		return installed, false
@@ -265,9 +327,16 @@ func ProgramStatus(name string) (bool, bool) {
 	case HasSystemd():
 		return systemdProgramStatus(name)
 	default:
+		if !validServiceName(name) {
+			return false, false
+		}
 		if _, err := os.Stat(filepath.Join(etcDir, "start-"+name+".sh")); err != nil {
 			return false, false
 		}
-		return true, exec.Command("pidof", knownPrograms[name]).Run() == nil
+		procName := knownPrograms[name]
+		if procName == "" {
+			return true, false
+		}
+		return true, exec.Command("pidof", procName).Run() == nil
 	}
 }

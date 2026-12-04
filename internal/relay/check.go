@@ -1,8 +1,9 @@
 package relay
 
 import (
-	"fmt"
 	"net"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -39,12 +40,13 @@ type RuleCheckResult struct {
 
 // Check 执行链路检测
 func Check(cfg *config.RelayConfig, ruleName string) CheckResult {
-	result := CheckResult{Server: cfg.Server}
+	server, _ := cfg.ActiveRelayEndpoint()
+	result := CheckResult{Server: server}
 
 	// 检测 frps 服务器连通性
-	if cfg.Server != "" {
+	if server != "" {
 		start := time.Now()
-		conn, err := net.DialTimeout("tcp", cfg.Server, checkTimeout)
+		conn, err := net.DialTimeout("tcp", server, checkTimeout)
 		if err == nil {
 			conn.Close()
 			result.ServerOK = true
@@ -75,7 +77,7 @@ func Check(cfg *config.RelayConfig, ruleName string) CheckResult {
 		wg.Add(1)
 		go func(idx int, r config.RelayRule) {
 			defer wg.Done()
-			result.Rules[idx] = checkRule(r, cfg.Server)
+			result.Rules[idx] = checkRule(r, server)
 		}(i, rule)
 	}
 	wg.Wait()
@@ -106,8 +108,16 @@ func checkRule(r config.RelayRule, server string) RuleCheckResult {
 		localIP = "127.0.0.1"
 	}
 
-	// 检测本地服务
-	localAddr := fmt.Sprintf("%s:%d", localIP, r.LocalPort)
+	// 检测本地服务（使用 net.JoinHostPort 兼容 IPv6）
+	localAddr := net.JoinHostPort(localIP, strconv.Itoa(r.LocalPort))
+	if strings.EqualFold(r.Proto, "udp") {
+		// UDP 无连接握手，不做误报的 TCP 拨号
+		rc.LocalOK = true
+		if r.RemotePort > 0 {
+			rc.RemoteOK = true
+		}
+		return rc
+	}
 	conn, err := net.DialTimeout("tcp", localAddr, checkTimeout)
 	if err == nil {
 		conn.Close()
@@ -118,8 +128,12 @@ func checkRule(r config.RelayRule, server string) RuleCheckResult {
 
 	// 检测远程穿透端口
 	if r.RemotePort > 0 && server != "" {
-		host, _, _ := net.SplitHostPort(server)
-		remoteAddr := fmt.Sprintf("%s:%d", host, r.RemotePort)
+		host, _, serr := net.SplitHostPort(server)
+		if serr != nil || host == "" {
+			rc.RemoteErr = "服务器地址格式无效"
+			return rc
+		}
+		remoteAddr := net.JoinHostPort(host, strconv.Itoa(r.RemotePort))
 		start := time.Now()
 		conn, err := net.DialTimeout("tcp", remoteAddr, checkTimeout)
 		if err == nil {

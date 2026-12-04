@@ -2,7 +2,9 @@ package cfapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -35,12 +37,36 @@ func (c *Client) DeleteTunnel(ctx context.Context, tunnelID string) error {
 	return nil
 }
 
+func cfStatusCode(err error) int {
+	var apiErr *cf.Error
+	if errors.As(err, &apiErr) && apiErr != nil {
+		return apiErr.StatusCode
+	}
+	return 0
+}
+
+func cfHasErrorCode(err error, code int64) bool {
+	var apiErr *cf.Error
+	if errors.As(err, &apiErr) && apiErr != nil {
+		for _, e := range apiErr.Errors {
+			if e.Code == code {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func IsTunnelActiveConnections(err error) bool {
 	if err == nil {
 		return false
 	}
-	s := err.Error()
-	return strings.Contains(s, "1022") ||
+	if cfHasErrorCode(err, 1022) {
+		return true
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "code\":1022") ||
+		strings.Contains(s, "code 1022") ||
 		strings.Contains(s, "active connections")
 }
 
@@ -48,40 +74,67 @@ func IsTunnelNotFound(err error) bool {
 	if err == nil {
 		return false
 	}
-	s := err.Error()
-	return strings.Contains(s, "404 Not Found") ||
+	if cfStatusCode(err) == http.StatusNotFound {
+		return true
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "404 not found") ||
 		strings.Contains(s, "not found") ||
 		strings.Contains(s, "does not exist")
 }
 
 // IsAuthError 判断错误是否为凭据/权限问题。
 //
-// 必须与"网络不可达"区分开：健康探测器在 API 调用失败后会去看边缘是否可达，
-// 若边缘可达就判定为 stalled 并触发重启。但权限不足时边缘当然是可达的，
-// 于是"Token 没给 Zero Trust 读权限"会被误判成"隧道卡死"，
-// 导致每过一个冷却周期就无谓重启一次健康的隧道。
-// 因此这类错误一律按 unknown 处理，不做任何自愈动作。
+// 必须与"网络不可达"区分开：优先检查 *cf.Error 的结构化状态码与错误码，
+// 字符串回退使用带上下文的锚定短语，避免 AccountID/TunnelUUID/临时端口中的
+// 裸数字（如 401/403/10000）造成误判。
 func IsAuthError(err error) bool {
 	if err == nil {
 		return false
 	}
-	// 大小写不敏感：Cloudflare 不同接口返回的文案并不统一
-	// （"Invalid API Token" / "Authentication error" / http 状态码都可能出现）
+	if sc := cfStatusCode(err); sc == http.StatusUnauthorized || sc == http.StatusForbidden {
+		return true
+	}
+	if cfHasErrorCode(err, 10000) {
+		return true
+	}
 	s := strings.ToLower(err.Error())
-	return strings.Contains(s, "401") ||
-		strings.Contains(s, "403") ||
+	return strings.Contains(s, "401 unauthorized") ||
+		strings.Contains(s, "403 forbidden") ||
+		strings.Contains(s, "http 401") ||
+		strings.Contains(s, "http 403") ||
 		strings.Contains(s, "authentication error") ||
 		strings.Contains(s, "unauthorized") ||
 		strings.Contains(s, "forbidden") ||
 		strings.Contains(s, "invalid token") ||
 		strings.Contains(s, "invalid api token") ||
-		strings.Contains(s, "10000")
+		strings.Contains(s, "code\":10000") ||
+		strings.Contains(s, "code 10000")
 }
 
-// ListTunnels 列出所有隧道
+// IsRateLimited 判断错误是否为 Cloudflare API 限流（429）。
+//
+// 限流说明请求过于频繁，不代表隧道断连：应归入 unknown 并退避。
+// 使用结构化状态码 + 锚定短语，避免 UUID/端口包含 "429" 造成误判。
+func IsRateLimited(err error) bool {
+	if err == nil {
+		return false
+	}
+	if cfStatusCode(err) == http.StatusTooManyRequests {
+		return true
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "429 too many requests") ||
+		strings.Contains(s, "http 429") ||
+		strings.Contains(s, "too many requests") ||
+		strings.Contains(s, "rate limit")
+}
+
+// ListTunnels 列出所有隧道（过滤已删除的历史隧道）
 func (c *Client) ListTunnels(ctx context.Context) ([]shared.CloudflareTunnel, error) {
 	pager := c.api.ZeroTrust.Tunnels.Cloudflared.ListAutoPaging(ctx, zero_trust.TunnelCloudflaredListParams{
 		AccountID: cf.F(c.accountID),
+		IsDeleted: cf.F(false),
 	})
 	var result []shared.CloudflareTunnel
 	for pager.Next() {
@@ -98,10 +151,39 @@ func (c *Client) PushIngressConfig(ctx context.Context, tunnelID string, routes 
 	// 添加 catch-all 规则
 	ingress := make([]zero_trust.TunnelCloudflaredConfigurationUpdateParamsConfigIngress, 0, len(routes)+1)
 	for _, r := range routes {
-		ingress = append(ingress, zero_trust.TunnelCloudflaredConfigurationUpdateParamsConfigIngress{
+		item := zero_trust.TunnelCloudflaredConfigurationUpdateParamsConfigIngress{
 			Hostname: cf.F(r.Hostname),
 			Service:  cf.F(r.Service),
-		})
+		}
+		if r.OriginRequest != nil && !r.OriginRequest.IsEmpty() {
+			or := zero_trust.TunnelCloudflaredConfigurationUpdateParamsConfigIngressOriginRequest{}
+			if r.OriginRequest.NoTLSVerify {
+				or.NoTLSVerify = cf.F(true)
+			}
+			if h := strings.TrimSpace(r.OriginRequest.HTTPHostHeader); h != "" {
+				or.HTTPHostHeader = cf.F(h)
+			}
+			if sni := strings.TrimSpace(r.OriginRequest.OriginServerName); sni != "" {
+				or.OriginServerName = cf.F(sni)
+			}
+			if r.OriginRequest.NoHappyEyeballs {
+				or.NoHappyEyeballs = cf.F(true)
+			}
+			if r.OriginRequest.KeepAliveConnections > 0 {
+				or.KeepAliveConnections = cf.F(int64(r.OriginRequest.KeepAliveConnections))
+			}
+			if raw := strings.TrimSpace(r.OriginRequest.ConnectTimeout); raw != "" {
+				if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+					sec := int64(d.Seconds())
+					if sec <= 0 {
+						sec = 1
+					}
+					or.ConnectTimeout = cf.F(sec)
+				}
+			}
+			item.OriginRequest = cf.F(or)
+		}
+		ingress = append(ingress, item)
 	}
 	ingress = append(ingress, zero_trust.TunnelCloudflaredConfigurationUpdateParamsConfigIngress{
 		Service: cf.F("http_status:404"),
@@ -119,10 +201,34 @@ func (c *Client) PushIngressConfig(ctx context.Context, tunnelID string, routes 
 	return nil
 }
 
+// OriginRequest 回源连接选项（与 config.OriginRequestConfig 对齐）
+type OriginRequest struct {
+	NoTLSVerify          bool
+	HTTPHostHeader       string
+	OriginServerName     string
+	ConnectTimeout       string
+	NoHappyEyeballs      bool
+	KeepAliveConnections int
+}
+
+// IsEmpty 判断是否未设置任何回源选项
+func (o *OriginRequest) IsEmpty() bool {
+	if o == nil {
+		return true
+	}
+	return !o.NoTLSVerify &&
+		strings.TrimSpace(o.HTTPHostHeader) == "" &&
+		strings.TrimSpace(o.OriginServerName) == "" &&
+		strings.TrimSpace(o.ConnectTimeout) == "" &&
+		!o.NoHappyEyeballs &&
+		o.KeepAliveConnections <= 0
+}
+
 // IngressRule ingress 路由规则
 type IngressRule struct {
-	Hostname string
-	Service  string
+	Hostname      string
+	Service       string
+	OriginRequest *OriginRequest
 }
 
 // GetTunnelToken 获取隧道运行 Token
@@ -132,6 +238,9 @@ func (c *Client) GetTunnelToken(ctx context.Context, tunnelID string) (string, e
 	})
 	if err != nil {
 		return "", fmt.Errorf("获取隧道 Token 失败: %w", err)
+	}
+	if token == nil {
+		return "", fmt.Errorf("获取隧道 Token 失败: 响应为空")
 	}
 	return *token, nil
 }

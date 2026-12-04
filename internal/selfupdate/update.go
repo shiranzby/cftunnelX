@@ -5,6 +5,8 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -15,7 +17,11 @@ import (
 	"time"
 )
 
-const repo = "shiranzby/cftunnelX"
+const (
+	repo             = "shiranzby/cftunnelX"
+	maxArchiveBytes  = 256 * 1024 * 1024 // 256 MiB
+	maxChecksumBytes = 1024 * 1024       // 1 MiB
+)
 
 type release struct {
 	TagName string `json:"tag_name"`
@@ -47,7 +53,97 @@ var mirrors = []string{
 	"",
 }
 
-// downloadRelease 依次尝试镜像下载发行包，返回包体字节。
+// ParseChecksums parses sha256sum-formatted checksums.txt content into filename -> lower-hex map.
+func ParseChecksums(raw string) map[string]string {
+	out := make(map[string]string)
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		hash := strings.ToLower(fields[0])
+		if len(hash) != 64 {
+			continue
+		}
+		if _, err := hex.DecodeString(hash); err != nil {
+			continue
+		}
+		name := strings.TrimPrefix(fields[1], "*")
+		name = strings.TrimPrefix(name, "./")
+		out[name] = hash
+	}
+	return out
+}
+
+// VerifySHA256 verifies data against an expected hex-encoded SHA-256 digest.
+func VerifySHA256(data []byte, expectedHex string) error {
+	expected := strings.ToLower(strings.TrimSpace(expectedHex))
+	if len(expected) != 64 {
+		return fmt.Errorf("无效 SHA-256 摘要长度: %d", len(expected))
+	}
+	sum := sha256.Sum256(data)
+	actual := hex.EncodeToString(sum[:])
+	if actual != expected {
+		return fmt.Errorf("SHA-256 校验不匹配（期望 %s，实际 %s），已中止更新", expected, actual)
+	}
+	return nil
+}
+
+func isValidExecutableHeader(data []byte) bool {
+	if len(data) < 4 {
+		return false
+	}
+	// ELF (\x7fELF), PE (MZ), Mach-O (32/64/fat)
+	if bytes.HasPrefix(data, []byte{0x7f, 'E', 'L', 'F'}) ||
+		bytes.HasPrefix(data, []byte{'M', 'Z'}) ||
+		bytes.HasPrefix(data, []byte{0xfe, 0xed, 0xfa, 0xce}) ||
+		bytes.HasPrefix(data, []byte{0xfe, 0xed, 0xfa, 0xcf}) ||
+		bytes.HasPrefix(data, []byte{0xce, 0xfa, 0xed, 0xfe}) ||
+		bytes.HasPrefix(data, []byte{0xcf, 0xfa, 0xed, 0xfe}) ||
+		bytes.HasPrefix(data, []byte{0xca, 0xfe, 0xba, 0xbe}) {
+		return true
+	}
+	return false
+}
+
+// fetchChecksums 尝试从官方 GitHub（优先）及镜像获取对应版本的 checksums.txt。
+func fetchChecksums(version string) (map[string]string, error) {
+	origin := fmt.Sprintf("https://github.com/%s/releases/download/%s/checksums.txt", repo, version)
+	client := &http.Client{Timeout: 20 * time.Second}
+	// 官方源优先，避免受单一镜像篡改影响
+	order := append([]string{""}, mirrors[:len(mirrors)-1]...)
+	var lastErr error
+	for _, m := range order {
+		resp, err := client.Get(m + origin)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if resp.StatusCode != 200 {
+			resp.Body.Close()
+			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+			continue
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxChecksumBytes))
+		resp.Body.Close()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		parsed := ParseChecksums(string(body))
+		if len(parsed) > 0 {
+			return parsed, nil
+		}
+		lastErr = fmt.Errorf("checksums.txt 为空或格式无效")
+	}
+	return nil, lastErr
+}
+
+// downloadRelease 依次尝试镜像下载发行包，返回包体字节（如 Release 提供 checksums.txt 则强制校验 SHA-256）。
 func downloadRelease(version string) ([]byte, error) {
 	ext := "tar.gz"
 	if runtime.GOOS == "windows" {
@@ -55,6 +151,11 @@ func downloadRelease(version string) ([]byte, error) {
 	}
 	asset := fmt.Sprintf("cftunnelX_%s_%s.%s", runtime.GOOS, runtime.GOARCH, ext)
 	origin := fmt.Sprintf("https://github.com/%s/releases/download/%s/", repo, version)
+
+	var expectedHash string
+	if checksums, err := fetchChecksums(version); err == nil {
+		expectedHash = checksums[asset]
+	}
 
 	client := &http.Client{Timeout: 300 * time.Second}
 	var lastErr error
@@ -76,11 +177,23 @@ func downloadRelease(version string) ([]byte, error) {
 			fmt.Printf("  下载源 %s 返回 HTTP %d\n", src, resp.StatusCode)
 			continue
 		}
-		body, err := io.ReadAll(resp.Body)
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxArchiveBytes+1))
 		resp.Body.Close()
 		if err != nil {
 			lastErr = err
 			continue
+		}
+		if len(body) > maxArchiveBytes {
+			lastErr = fmt.Errorf("发行包大小超过 %d 字节上限", maxArchiveBytes)
+			continue
+		}
+		if expectedHash != "" {
+			if err := VerifySHA256(body, expectedHash); err != nil {
+				lastErr = err
+				fmt.Printf("  下载源 %s 校验失败: %v\n", src, err)
+				continue
+			}
+			fmt.Printf("  SHA-256 校验通过 (%s...)\n", expectedHash[:12])
 		}
 		fmt.Printf("  已从 %s 下载 %d 字节\n", src, len(body))
 		return body, nil
@@ -103,6 +216,9 @@ func Update(version string) error {
 	}
 	if err != nil {
 		return err
+	}
+	if !isValidExecutableHeader(binData) {
+		return fmt.Errorf("解压产物不是有效的可执行二进制文件，已中止替换")
 	}
 
 	exe, err := os.Executable()

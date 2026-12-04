@@ -7,12 +7,15 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/shiranzby/cftunnelX/internal/authproxy"
 	"github.com/shiranzby/cftunnelX/internal/config"
 	"github.com/shiranzby/cftunnelX/internal/ingress"
 )
+
+var authProxyLifecycleMu sync.Mutex
 
 // authproxy 常驻进程相关的路径与生命周期管理。
 
@@ -39,17 +42,14 @@ func AuthProxyRunning() bool {
 // 因此代理必须活在独立进程中：CLI、Web 面板、外部守护谁都可以触发它，
 // 但它不依赖任何"短命令"的存活。
 func StartAuthProxies(cfg *config.Config) (bool, error) {
+	authProxyLifecycleMu.Lock()
+	defer authProxyLifecycleMu.Unlock()
+
 	ports := ingress.ProxyPorts(cfg)
 	if len(ports) == 0 {
 		return false, nil
 	}
 	// 只有「这些端口上确实是**我们的**代理」才算就绪。
-	//
-	// 🔴 这里曾经用 ingress.AllListening(ports) 判断，即"端口有人在监听就算就绪"。
-	// 默认端口取「源站端口 + 1」，极易被别的本地服务占用；那样会误判为就绪、
-	// 直接返回，代理从未启动，而上层仍按配置把 ingress 指向那个端口 ——
-	// 公网流量被导向无关服务且不经认证（缺陷 CFX-AUTHPROXY-INGRESS-001）。
-	// 现在改为带身份校验的探活。
 	if len(authproxy.ProbePorts(ports)) == 0 {
 		return false, nil
 	}
@@ -58,6 +58,14 @@ func StartAuthProxies(cfg *config.Config) (bool, error) {
 	// 不要反复拉起注定失败的子进程（那会刷屏且永远不收敛）。
 	if err := checkAuthProxyPortConflicts(ports); err != nil {
 		return false, err
+	}
+
+	// 若旧的受管 authproxy 进程仍在运行（例如新增了鉴权路由端口），先平滑停掉旧进程，
+	// 避免拉起第二个 authproxy 进程导致端口冲突与孤儿进程泄漏。
+	if AuthProxyRunning() {
+		if err := stopAuthProxiesLocked(); err != nil {
+			return false, fmt.Errorf("停止旧鉴权代理进程失败: %w", err)
+		}
 	}
 
 	exe, err := os.Executable()
@@ -80,10 +88,9 @@ func StartAuthProxies(cfg *config.Config) (bool, error) {
 	// 子进程已持有 fd 副本，父进程侧立即关闭，避免句柄泄漏
 	logFile.Close()
 
-	if err := os.MkdirAll(config.RunDir(), 0700); err != nil {
-		return false, err
-	}
-	if err := os.WriteFile(AuthProxyPIDPath(), []byte(strconv.Itoa(cmd.Process.Pid)), 0600); err != nil {
+	if err := writePIDFileAtomic(AuthProxyPIDPath(), cmd.Process.Pid); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
 		return false, err
 	}
 	reapProcess(cmd)
@@ -125,19 +132,25 @@ func checkAuthProxyPortConflicts(ports []int) error {
 
 // StopAuthProxies 停止常驻鉴权代理进程。
 func StopAuthProxies() error {
+	authProxyLifecycleMu.Lock()
+	defer authProxyLifecycleMu.Unlock()
+	return stopAuthProxiesLocked()
+}
+
+func stopAuthProxiesLocked() error {
 	pid := readPIDFile(AuthProxyPIDPath())
 	if pid <= 0 {
+		_ = os.Remove(AuthProxyPIDPath())
 		return nil
 	}
-	err := processKill(pid)
-	// 等进程真正退出，避免紧接着重启时端口仍被占用
-	for i := 0; i < 30; i++ {
-		if !processRunning(pid) {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
+	if !processRunning(pid) {
+		_ = os.Remove(AuthProxyPIDPath())
+		return nil
 	}
-	os.Remove(AuthProxyPIDPath())
+	err := processTerminateGraceful(pid, 3*time.Second)
+	if !processRunning(pid) {
+		_ = os.Remove(AuthProxyPIDPath())
+	}
 	if err != nil {
 		return fmt.Errorf("停止鉴权代理进程失败: %w", err)
 	}

@@ -1,15 +1,33 @@
 ﻿# cftunnelX Windows 安装脚本
-# 用法: irm https://raw.githubusercontent.com/shiranzby/cftunnelX/main/install.ps1 | iex
+# 用法: irm https://raw.githubusercontent.com/shiranzby/cftunnelX/master/install.ps1 | iex
 $ErrorActionPreference = "Stop"
 $repo = "shiranzby/cftunnelX"
 $installDir = "$env:LOCALAPPDATA\cftunnelX"
 
-$arch = if ([Environment]::Is64BitOperatingSystem) { "amd64" } else { "amd64" }
-$url = "https://github.com/$repo/releases/latest/download/cftunnelX_windows_$arch.zip"
+$arch = if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [System.Runtime.InteropServices.Architecture]::Arm64) { "arm64" } else { "amd64" }
+$asset = "cftunnelX_windows_$arch.zip"
+$url = "https://github.com/$repo/releases/latest/download/$asset"
+$checksumUrl = "https://github.com/$repo/releases/latest/download/checksums.txt"
 
 Write-Host "正在下载 cftunnelX (windows/$arch)..."
 $tmp = New-TemporaryFile | Rename-Item -NewName { $_.Name + ".zip" } -PassThru
 Invoke-WebRequest -Uri $url -OutFile $tmp.FullName
+
+try {
+    $checksums = (Invoke-WebRequest -Uri $checksumUrl -TimeoutSec 15).Content -split "`n"
+    $line = $checksums | Where-Object { $_ -match "\s+\*?(\./)?$([regex]::Escape($asset))\s*$" } | Select-Object -First 1
+    if ($line) {
+        $expected = ($line.Trim() -split "\s+")[0].ToLowerInvariant()
+        $actual = (Get-FileHash -Path $tmp.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actual -ne $expected) {
+            Remove-Item $tmp.FullName -Force -ErrorAction SilentlyContinue
+            throw "SHA-256 校验失败（期望 $expected，实际 $actual），已中止安装"
+        }
+        Write-Host "SHA-256 校验通过 ($($actual.Substring(0, 12))...)"
+    }
+} catch [System.Net.WebException] {
+    Write-Host "提示: 未获取到 checksums.txt，跳过哈希校验"
+}
 
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
 Expand-Archive -Path $tmp.FullName -DestinationPath $installDir -Force

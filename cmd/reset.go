@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"github.com/shiranzby/cftunnelX/internal/config"
+	"github.com/shiranzby/cftunnelX/internal/daemon"
+	"github.com/shiranzby/cftunnelX/internal/relay"
 	"github.com/spf13/cobra"
 )
 
@@ -33,12 +35,33 @@ var resetCmd = &cobra.Command{
 		}
 
 		cfg, _ := config.Load()
-		if cfg != nil && cfg.ActiveTunnel() != nil {
-			destroyForce = true
-			if err := destroyCmd.RunE(cmd, nil); err != nil {
-				fmt.Printf("警告: 删除隧道失败: %v\n", err)
+		if cfg != nil {
+			for i := 0; i < len(cfg.Tunnels)+1; i++ {
+				cur, _ := config.Load()
+				if cur == nil || cur.ActiveTunnel() == nil {
+					break
+				}
+				before := len(cur.Tunnels)
+				destroyForce = true
+				if err := destroyCmd.RunE(cmd, nil); err != nil {
+					fmt.Printf("警告: 删除隧道失败: %v\n", err)
+					break
+				}
+				after, _ := config.Load()
+				if after == nil || len(after.Tunnels) >= before {
+					break
+				}
+			}
+			for _, t := range cfg.Tunnels {
+				if daemon.RunningTunnel(t.ID) {
+					_ = daemon.StopTunnel(t.ID)
+				}
 			}
 		}
+		_ = daemon.Stop()
+		_ = daemon.StopAuthProxies()
+		_ = daemon.StopQuick()
+		_ = relay.Stop()
 
 		if err := os.RemoveAll(config.Dir()); err != nil {
 			return fmt.Errorf("清除配置目录失败: %w", err)

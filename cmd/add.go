@@ -4,22 +4,34 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/shiranzby/cftunnelX/internal/authproxy"
 	"github.com/shiranzby/cftunnelX/internal/cfapi"
 	"github.com/shiranzby/cftunnelX/internal/config"
+	"github.com/shiranzby/cftunnelX/internal/daemon"
 	"github.com/shiranzby/cftunnelX/internal/ingress"
 	"github.com/spf13/cobra"
 )
 
 var addDomain string
 var addAuth string
+var addService string
+var addNoTLSVerify bool
+var addHostHeader string
+var addOriginSNI string
+var addConnectTimeout string
 
 func init() {
 	addCmd.Flags().StringVarP(&addDomain, "domain", "d", "", "完整域名 (如 webhook.example.com)")
 	addCmd.MarkFlagRequired("domain")
 	addCmd.Flags().StringVarP(&addAuth, "auth", "a", "", "启用密码保护 (格式: 用户名:密码)")
+	addCmd.Flags().StringVar(&addService, "service", "", "完整回源地址 (如 https://192.168.1.10:8006 / ssh://127.0.0.1:22 / rdp://127.0.0.1:3389)")
+	addCmd.Flags().BoolVar(&addNoTLSVerify, "no-tls-verify", false, "跳过上游自签名 HTTPS 证书校验（适合 PVE/群晖/ESXi）")
+	addCmd.Flags().StringVar(&addHostHeader, "host-header", "", "自定义回源 HTTP Host 请求头")
+	addCmd.Flags().StringVar(&addOriginSNI, "origin-server-name", "", "自定义回源 TLS SNI 主机名")
+	addCmd.Flags().StringVar(&addConnectTimeout, "connect-timeout", "", "自定义回源连接超时 (如 30s)")
 	rootCmd.AddCommand(addCmd)
 }
 
@@ -40,29 +52,102 @@ func pushIngress(client *cfapi.Client, ctx context.Context, cfg *config.Config) 
 	return client.PushIngressConfig(ctx, cfg.ActiveTunnelID(), rules)
 }
 
-// findZoneForDomain 通过遍历账户 Zone 列表匹配域名（支持多级 TLD）
+func pushTunnelIngress(client *cfapi.Client, ctx context.Context, tunnel *config.TunnelConfig) error {
+	if tunnel == nil {
+		return fmt.Errorf("未找到目标隧道")
+	}
+	rules, err := ingress.BuildRules(tunnel)
+	if err != nil {
+		return err
+	}
+	return client.PushIngressConfig(ctx, tunnel.ID, rules)
+}
+
+func validatePortStr(port string) (int, error) {
+	p, err := strconv.Atoi(strings.TrimSpace(port))
+	if err != nil || p < 1 || p > 65535 {
+		return 0, fmt.Errorf("无效端口号 %q（应为 1-65535）", port)
+	}
+	return p, nil
+}
+
+// findZoneForDomain 通过遍历账户 Zone 列表匹配域名（支持多级 TLD，大小写不敏感且取最长后缀匹配）
 func findZoneForDomain(client *cfapi.Client, ctx context.Context, domain string) (*cfapi.ZoneInfo, error) {
 	zoneList, err := client.ListZones(ctx)
 	if err != nil {
 		return nil, err
 	}
+	lower := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	var best *cfapi.ZoneInfo
 	for _, z := range zoneList {
-		if domain == z.Name || strings.HasSuffix(domain, "."+z.Name) {
-			return &cfapi.ZoneInfo{ID: z.ID, Name: z.Name}, nil
+		zName := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(z.Name), "."))
+		if zName == "" {
+			continue
 		}
+		if lower == zName || strings.HasSuffix(lower, "."+zName) {
+			if best == nil || len(zName) > len(best.Name) {
+				best = &cfapi.ZoneInfo{ID: z.ID, Name: z.Name}
+			}
+		}
+	}
+	if best != nil {
+		return best, nil
 	}
 	return nil, fmt.Errorf("未找到域名 %s 对应的 Zone，请确认域名已添加到 Cloudflare", domain)
 }
 
 var addCmd = &cobra.Command{
-	Use:   "add <名称> <端口>",
+	Use:   "add <名称> [端口]",
 	Short: "添加路由（自动创建 CNAME + 更新 ingress）",
-	Args:  cobra.ExactArgs(2),
+	Args:  cobra.RangeArgs(1, 2),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		name, port := args[0], args[1]
-		// 127.0.0.1 而非 localhost：Linux 上 localhost 优先解析为 ::1，
-		// 服务只监听 IPv4 时 cloudflared 连 ::1 会 connection refused，表现为 502。
-		service := "http://127.0.0.1:" + port
+		name := strings.TrimSpace(args[0])
+		if name == "" {
+			return fmt.Errorf("路由名称不能为空")
+		}
+		var service string
+		if strings.TrimSpace(addService) != "" {
+			service = strings.TrimSpace(addService)
+		} else {
+			if len(args) < 2 {
+				return fmt.Errorf("请提供本地端口，或通过 --service 指定完整服务地址")
+			}
+			portNum, err := validatePortStr(args[1])
+			if err != nil {
+				return err
+			}
+			// 127.0.0.1 而非 localhost：Linux 上 localhost 优先解析为 ::1，
+			// 服务只监听 IPv4 时 cloudflared 连 ::1 会 connection refused，表现为 502。
+			service = fmt.Sprintf("http://127.0.0.1:%d", portNum)
+		}
+
+		var authCfg *config.AuthProxy
+		if addAuth != "" {
+			user, pass, err := parseAuth(addAuth)
+			if err != nil {
+				return err
+			}
+			hashedPass, err := config.HashPassword(pass)
+			if err != nil {
+				return err
+			}
+			authCfg = &config.AuthProxy{
+				Username:   user,
+				Password:   hashedPass,
+				SigningKey: hex.EncodeToString(authproxy.RandomKey()),
+			}
+		}
+
+		var originReq *config.OriginRequestConfig
+		candidateOrigin := &config.OriginRequestConfig{
+			NoTLSVerify:      addNoTLSVerify,
+			HTTPHostHeader:   strings.TrimSpace(addHostHeader),
+			OriginServerName: strings.TrimSpace(addOriginSNI),
+			ConnectTimeout:   strings.TrimSpace(addConnectTimeout),
+		}
+		if !candidateOrigin.IsEmpty() {
+			originReq = candidateOrigin
+		}
 
 		cfg, err := config.Load()
 		if err != nil {
@@ -110,24 +195,15 @@ var addCmd = &cobra.Command{
 
 		// 构建路由配置
 		route := config.RouteConfig{
-			Name:        name,
-			Hostname:    addDomain,
-			Service:     service,
-			ZoneID:      zone.ID,
-			DNSRecordID: recordID,
+			Name:          name,
+			Hostname:      addDomain,
+			Service:       service,
+			ZoneID:        zone.ID,
+			DNSRecordID:   recordID,
+			Auth:          authCfg,
+			OriginRequest: originReq,
 		}
-
-		// 如果指定了 --auth，填充鉴权配置
-		if addAuth != "" {
-			user, pass, err := parseAuth(addAuth)
-			if err != nil {
-				return err
-			}
-			route.Auth = &config.AuthProxy{
-				Username:   user,
-				Password:   pass,
-				SigningKey: hex.EncodeToString(authproxy.RandomKey()),
-			}
+		if authCfg != nil {
 			fmt.Printf("已启用密码保护: %s\n", addDomain)
 		}
 
@@ -137,10 +213,20 @@ var addCmd = &cobra.Command{
 			return err
 		}
 
+		if authCfg != nil {
+			if _, err := daemon.StartAuthProxies(cfg); err != nil {
+				cfg.RemoveRoute(name)
+				_ = cfg.Save()
+				return fmt.Errorf("启动鉴权代理失败: %w（已回滚本地路由；DNS 记录已创建，请排查后重试）", err)
+			}
+		}
+
 		// 推送 ingress 配置到远端
 		fmt.Println("正在同步 ingress 配置...")
 		if err := pushIngress(client, ctx, cfg); err != nil {
-			return fmt.Errorf("推送 ingress 失败: %w（DNS 记录已创建，请排查后重试 add 或手动删除 DNS 记录）", err)
+			cfg.RemoveRoute(name)
+			_ = cfg.Save()
+			return fmt.Errorf("推送 ingress 失败: %w（已回滚本地路由；DNS 记录已创建，请排查后重试 add 或手动删除 DNS 记录）", err)
 		}
 
 		fmt.Printf("路由已添加: %s → %s (%s)\n", addDomain, service, name)

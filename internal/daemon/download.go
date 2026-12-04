@@ -249,8 +249,11 @@ func download(dest string) error {
 			continue
 		}
 
-		// 以 URL 末段作为文件名提示，用于判断是否需要解压 .tgz
+		// 以 URL Path 末段作为文件名提示（忽略 query/fragment），用于判断是否需要解压 .tgz
 		nameHint := url
+		if q := strings.IndexAny(nameHint, "?#"); q >= 0 {
+			nameHint = nameHint[:q]
+		}
 		if idx := strings.LastIndex(nameHint, "/"); idx >= 0 {
 			nameHint = nameHint[idx+1:]
 		}
@@ -266,30 +269,87 @@ func download(dest string) error {
 	return fmt.Errorf("所有下载源均失败，最后错误: %w", lastErr)
 }
 
-// saveCloudflared 将下载内容保存到目标路径
-func saveCloudflared(r io.Reader, dest, filename string) error {
-	tmp := dest + ".download"
-	_ = os.Remove(tmp)
-	defer os.Remove(tmp)
-	if strings.HasSuffix(filename, ".tgz") {
-		if err := extractTgz(r, tmp); err != nil {
-			return err
-		}
-		return os.Rename(tmp, dest)
-	}
-	f, err := os.Create(tmp)
+const maxCloudflaredSize = 256 << 20 // 256 MiB 上限，防止解压炸弹或恶意大响应写满磁盘
+
+// validExecutableHeader 校验下载产物是否为当前平台合法的可执行文件头，
+// 防止第三方 GitHub 代理在 HTTP 200 下返回 HTML 限流/错误页污染本地二进制缓存。
+func validExecutableHeader(path string) error {
+	f, err := os.Open(path)
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(f, r); err != nil {
-		f.Close()
+	defer f.Close()
+	var hdr [4]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		return fmt.Errorf("文件过小或已损坏: %w", err)
+	}
+	switch runtime.GOOS {
+	case "windows":
+		if hdr[0] == 'M' && hdr[1] == 'Z' {
+			return nil
+		}
+		return fmt.Errorf("下载内容不是有效的 Windows PE 可执行文件（可能是代理返回的错误页）")
+	case "darwin":
+		// Mach-O 32/64 或 Universal Fat binary
+		if (hdr[0] == 0xcf && hdr[1] == 0xfa && hdr[2] == 0xed && hdr[3] == 0xfe) ||
+			(hdr[0] == 0xfe && hdr[1] == 0xed && hdr[2] == 0xfa && hdr[3] == 0xcf) ||
+			(hdr[0] == 0xca && hdr[1] == 0xfe && hdr[2] == 0xba && hdr[3] == 0xbe) ||
+			(hdr[0] == 0xbe && hdr[1] == 0xba && hdr[2] == 0xfe && hdr[3] == 0xca) {
+			return nil
+		}
+		return fmt.Errorf("下载内容不是有效的 macOS Mach-O 可执行文件（可能是代理返回的错误页）")
+	default:
+		if hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F' {
+			return nil
+		}
+		return fmt.Errorf("下载内容不是有效的 ELF 可执行文件（可能是代理返回的错误页）")
+	}
+}
+
+// saveCloudflared 将下载内容保存到目标路径
+func saveCloudflared(r io.Reader, dest, filename string) error {
+	dir := filepath.Dir(dest)
+	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
-	if err := f.Close(); err != nil {
+	tmpFile, err := os.CreateTemp(dir, ".cloudflared-dl-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := tmpFile.Name()
+	_ = tmpFile.Close()
+	defer os.Remove(tmp)
+
+	limited := io.LimitReader(r, maxCloudflaredSize+1)
+	if strings.HasSuffix(filename, ".tgz") {
+		if err := extractTgz(limited, tmp); err != nil {
+			return err
+		}
+	} else {
+		f, err := os.Create(tmp)
+		if err != nil {
+			return err
+		}
+		n, err := io.Copy(f, limited)
+		if err != nil {
+			_ = f.Close()
+			return err
+		}
+		if n > maxCloudflaredSize {
+			_ = f.Close()
+			return fmt.Errorf("cloudflared 下载体积超过上限 (%d MiB)", maxCloudflaredSize>>20)
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+	}
+	if err := validExecutableHeader(tmp); err != nil {
 		return err
 	}
 	if runtime.GOOS != "windows" {
-		os.Chmod(tmp, 0755)
+		if err := os.Chmod(tmp, 0755); err != nil {
+			return err
+		}
 	}
 	return os.Rename(tmp, dest)
 }
@@ -309,16 +369,28 @@ func extractTgz(r io.Reader, dest string) error {
 		if err != nil {
 			return fmt.Errorf("解压失败: %w", err)
 		}
-		if filepath.Base(hdr.Name) == "cloudflared" {
+		if hdr.Typeflag == tar.TypeReg && filepath.Base(hdr.Name) == "cloudflared" {
 			f, err := os.Create(dest)
 			if err != nil {
 				return err
 			}
-			defer f.Close()
-			if _, err := io.Copy(f, tr); err != nil {
+			n, err := io.Copy(f, io.LimitReader(tr, maxCloudflaredSize+1))
+			if err != nil {
+				_ = f.Close()
 				return err
 			}
-			os.Chmod(dest, 0755)
+			if n > maxCloudflaredSize {
+				_ = f.Close()
+				return fmt.Errorf("cloudflared 解压体积超过上限 (%d MiB)", maxCloudflaredSize>>20)
+			}
+			if err := f.Close(); err != nil {
+				return err
+			}
+			if runtime.GOOS != "windows" {
+				if err := os.Chmod(dest, 0755); err != nil {
+					return err
+				}
+			}
 			return nil
 		}
 	}

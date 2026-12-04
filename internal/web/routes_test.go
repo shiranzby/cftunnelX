@@ -16,14 +16,14 @@ import (
 // 人都能把路由的 auth 密码读走。设备端实测确认过该接口会返回
 // {"Username":"...","Password":"..."}。
 func TestSanitizeRoutesHidesPassword(t *testing.T) {
-	const secret = "SuperSecretPassword-0618123"
+	const secret = "SuperSecretPassword-TestOnly"
 	cfg := &config.Config{}
 	cfg.Tunnels = []config.TunnelConfig{{
 		ID: "t1", Name: "t", Token: "tok",
 		Routes: []config.RouteConfig{{
 			Name: "protected", Hostname: "a.example.com", Service: "http://localhost:5250",
 			Auth: &config.AuthProxy{
-				Username: "shiran", Password: secret, SigningKey: "88003e59deadbeef",
+				Username: "demo-user", Password: secret, SigningKey: "88003e59deadbeef",
 			},
 		}},
 	}}
@@ -44,7 +44,7 @@ func TestSanitizeRoutesHidesPassword(t *testing.T) {
 	if !strings.Contains(raw, `"has_password":true`) {
 		t.Errorf("应保留 has_password 字段:\n%s", raw)
 	}
-	if !strings.Contains(raw, `"username":"shiran"`) {
+	if !strings.Contains(raw, `"username":"demo-user"`) {
 		t.Errorf("应保留用户名:\n%s", raw)
 	}
 	if !strings.Contains(raw, `"listen_port":5251`) {

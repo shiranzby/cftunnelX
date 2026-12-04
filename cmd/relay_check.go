@@ -35,6 +35,9 @@ var relayCheckCmd = &cobra.Command{
 		ruleName := ""
 		if len(args) > 0 {
 			ruleName = args[0]
+			if cfg.FindRelayRule(ruleName) == nil {
+				return fmt.Errorf("未找到中继规则 %q", ruleName)
+			}
 		}
 
 		result := relay.Check(&cfg.Relay, ruleName)

@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/shiranzby/cftunnelX/internal/config"
@@ -14,12 +15,15 @@ import (
 
 // Desired 期望运行的一个鉴权代理。
 type Desired struct {
-	Port       int
-	TargetPort string
-	Username   string
-	Password   string
-	SigningKey []byte
-	CookieTTL  time.Duration
+	Port           int
+	TargetPort     string
+	TargetURL      string
+	NoTLSVerify    bool
+	HTTPHostHeader string
+	Username       string
+	Password       string
+	SigningKey     []byte
+	CookieTTL      time.Duration
 	// Salt 用于在未配置 signing_key 时派生一个稳定的密钥（通常取路由名或域名）。
 	Salt string
 }
@@ -29,6 +33,9 @@ func (d Desired) Fingerprint() string {
 	raw := strings.Join([]string{
 		strconv.Itoa(d.Port),
 		d.TargetPort,
+		d.TargetURL,
+		strconv.FormatBool(d.NoTLSVerify),
+		d.HTTPHostHeader,
 		d.Username,
 		d.Password,
 		hex.EncodeToString(d.SigningKey),
@@ -63,6 +70,11 @@ func DesiredFromConfig(cfg *config.Config) ([]Desired, []string) {
 	var problems []string
 
 	for _, r := range cfg.AllRoutes() {
+		if r.Auth != nil && !r.AuthEnabled() {
+			problems = append(problems,
+				fmt.Sprintf("路由 %s 配置了 auth 但用户名或密码为空，拒绝按无鉴权放行", r.Name))
+			continue
+		}
 		if !r.AuthEnabled() {
 			continue
 		}
@@ -95,17 +107,69 @@ func DesiredFromConfig(cfg *config.Config) ([]Desired, []string) {
 		d := Desired{
 			Port:       port,
 			TargetPort: target,
+			TargetURL:  strings.TrimSpace(r.Service),
 			Username:   r.Auth.Username,
 			Password:   r.Auth.Password,
 			SigningKey: sk,
 			CookieTTL:  ttl,
 			Salt:       salt,
 		}
+		if r.OriginRequest != nil {
+			d.NoTLSVerify = r.OriginRequest.NoTLSVerify
+			d.HTTPHostHeader = strings.TrimSpace(r.OriginRequest.HTTPHostHeader)
+		}
 		// 同一端口被多条路由引用时取第一条并提示，避免静默覆盖
 		if prev, ok := byPort[port]; ok && prev.Fingerprint() != d.Fingerprint() {
 			problems = append(problems,
 				fmt.Sprintf("端口 %d 被多条鉴权路由使用且配置不同（%s / %s），已采用先出现者",
 					port, prev.Username, d.Username))
+			continue
+		}
+		byPort[port] = d
+	}
+
+	// 同时接管启用了鉴权的中继 HTTP/HTTPS 规则
+	for _, rr := range cfg.Relay.Rules {
+		if rr.Auth != nil && !rr.AuthEnabled() {
+			problems = append(problems,
+				fmt.Sprintf("中继规则 %s 配置了 auth 但非 HTTP/HTTPS 或凭据不完整", rr.Name))
+			continue
+		}
+		if !rr.AuthEnabled() {
+			continue
+		}
+		port := rr.AuthProxyPort()
+		if port <= 0 || rr.LocalPort <= 0 || rr.LocalPort > 65535 {
+			problems = append(problems, fmt.Sprintf("中继规则 %s 端口无效，无法启动鉴权代理", rr.Name))
+			continue
+		}
+		localIP := strings.TrimSpace(rr.LocalIP)
+		if localIP == "" {
+			localIP = "127.0.0.1"
+		}
+		scheme := strings.ToLower(strings.TrimSpace(rr.Proto))
+		if scheme != "https" {
+			scheme = "http"
+		}
+		salt := "relay:" + rr.Name
+		if rr.Domain != "" {
+			salt = "relay:" + rr.Domain
+		}
+		sk, _ := hex.DecodeString(strings.TrimSpace(rr.Auth.SigningKey))
+		ttl := time.Duration(rr.Auth.CookieTTLOrDefault()) * time.Second
+		d := Desired{
+			Port:        port,
+			TargetPort:  strconv.Itoa(rr.LocalPort),
+			TargetURL:   fmt.Sprintf("%s://%s:%d", scheme, localIP, rr.LocalPort),
+			NoTLSVerify: scheme == "https",
+			Username:    rr.Auth.Username,
+			Password:    rr.Auth.Password,
+			SigningKey:  sk,
+			CookieTTL:   ttl,
+			Salt:        salt,
+		}
+		if prev, ok := byPort[port]; ok && prev.Fingerprint() != d.Fingerprint() {
+			problems = append(problems, fmt.Sprintf("端口 %d 存在鉴权代理冲突（中继规则 %s）", port, rr.Name))
 			continue
 		}
 		byPort[port] = d
@@ -131,6 +195,7 @@ type managedProxy struct {
 //   - 配置变化（改密码、改目标端口）必须重启对应代理才会生效，
 //     否则用户改了密码却发现旧密码仍然可用。
 type Manager struct {
+	mu      sync.Mutex
 	running map[int]*managedProxy
 }
 
@@ -140,6 +205,9 @@ func NewManager() *Manager {
 
 // Reconcile 使运行集合与期望集合一致。返回是否有任何增删改。
 func (m *Manager) Reconcile(desired []Desired) (changed bool, errs []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	want := make(map[int]Desired, len(desired))
 	for _, d := range desired {
 		want[d.Port] = d
@@ -164,17 +232,21 @@ func (m *Manager) Reconcile(desired []Desired) (changed bool, errs []string) {
 			continue
 		}
 		p, err := NewOnPort(Config{
-			Username:   d.Username,
-			Password:   d.Password,
-			TargetPort: d.TargetPort,
-			SigningKey: d.key(),
-			CookieTTL:  d.CookieTTL,
+			Username:       d.Username,
+			Password:       d.Password,
+			TargetPort:     d.TargetPort,
+			TargetURL:      d.TargetURL,
+			NoTLSVerify:    d.NoTLSVerify,
+			HTTPHostHeader: d.HTTPHostHeader,
+			SigningKey:     d.key(),
+			CookieTTL:      d.CookieTTL,
 		}, port)
 		if err != nil {
 			errs = append(errs, err.Error())
 			continue
 		}
 		if err := p.Start(); err != nil {
+			_ = p.Stop()
 			errs = append(errs, fmt.Sprintf("启动端口 %d 的鉴权代理失败: %v", port, err))
 			continue
 		}
@@ -186,6 +258,8 @@ func (m *Manager) Reconcile(desired []Desired) (changed bool, errs []string) {
 
 // Ports 返回当前正在监听的端口（升序）。
 func (m *Manager) Ports() []int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	ports := make([]int, 0, len(m.running))
 	for p := range m.running {
 		ports = append(ports, p)
@@ -196,11 +270,15 @@ func (m *Manager) Ports() []int {
 
 // Active 返回当前运行的代理数量。
 func (m *Manager) Active() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return len(m.running)
 }
 
 // StopAll 停止全部代理。
 func (m *Manager) StopAll() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	for port, mp := range m.running {
 		_ = mp.proxy.Stop()
 		delete(m.running, port)

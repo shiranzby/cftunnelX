@@ -75,9 +75,12 @@ func (l *Launchd) Install(binPath, token string) error {
         <string>--protocol</string>
         <string>http2</string>
         <string>run</string>
-        <string>--token</string>
-        <string>` + xmlEscape(token) + `</string>
     </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>TUNNEL_TOKEN</key>
+        <string>` + xmlEscape(token) + `</string>
+    </dict>
     <key>KeepAlive</key>
     <true/>
     <key>RunAtLoad</key>
@@ -91,7 +94,9 @@ func (l *Launchd) Install(binPath, token string) error {
 </dict>
 </plist>
 `
-	if err := os.WriteFile(l.plistPath(), []byte(plist), 0644); err != nil {
+	// 重装或轮换 token 时先 bootout 旧任务，避免 bootstrap 报 exit 5 / 37
+	exec.Command("launchctl", "bootout", "system/"+plistName).Run()
+	if err := os.WriteFile(l.plistPath(), []byte(plist), 0600); err != nil {
 		return fmt.Errorf("写入 LaunchDaemon 失败（需要 root）: %w", err)
 	}
 
@@ -136,20 +141,41 @@ func (l *Launchd) Uninstall() error {
 	return nil
 }
 
-func (l *Launchd) Running() bool {
-	// launchctl list 只能说明已加载，这里进一步确认进程存在（PID 列非 "-"）
-	out, err := exec.Command("launchctl", "list", plistName).Output()
-	if err != nil {
-		return false
-	}
-	for _, line := range strings.Split(string(out), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
-			continue
+// parseLaunchdRunning 解析 launchctl print system/<label> 或 launchctl list <label> 输出。
+// macOS 上 `launchctl list <label>` 返回 NeXTSTEP 字典（`"PID" = 12345;`），
+// 而 `launchctl print system/<label>` 返回 `pid = 12345` / `state = running`。
+func parseLaunchdRunning(out string) bool {
+	for _, line := range strings.Split(out, "\n") {
+		trimmed := strings.TrimSpace(line)
+		// `launchctl print`: "pid = 12345" 或 "state = running"
+		if strings.HasPrefix(trimmed, "pid = ") {
+			val := strings.TrimSpace(strings.TrimPrefix(trimmed, "pid = "))
+			if pid, err := strconv.Atoi(val); err == nil && pid > 0 {
+				return true
+			}
 		}
-		if pid, convErr := strconv.Atoi(fields[0]); convErr == nil && pid > 0 {
+		if trimmed == "state = running" {
 			return true
 		}
+		// `launchctl list <label>`: `"PID" = 12345;`
+		if strings.HasPrefix(trimmed, `"PID"`) {
+			if idx := strings.Index(trimmed, "="); idx >= 0 {
+				val := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(trimmed[idx+1:]), ";"))
+				if pid, err := strconv.Atoi(val); err == nil && pid > 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (l *Launchd) Running() bool {
+	if out, err := exec.Command("launchctl", "print", "system/"+plistName).Output(); err == nil {
+		return parseLaunchdRunning(string(out))
+	}
+	if out, err := exec.Command("launchctl", "list", plistName).Output(); err == nil {
+		return parseLaunchdRunning(string(out))
 	}
 	return false
 }

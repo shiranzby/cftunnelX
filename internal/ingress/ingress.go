@@ -114,8 +114,20 @@ func BuildRulesForConfig(cfg *config.Config) ([]cfapi.IngressRule, error) {
 // 自己的代理，从而把公网流量导过去。
 func checkRoutesReady(routes []config.RouteConfig) error {
 	var missing []string
-	checked := map[int]bool{}
+	type portBinding struct {
+		routeName string
+		service   string
+		user      string
+		pass      string
+		key       string
+	}
+	checked := map[int]portBinding{}
 	for _, r := range routes {
+		if r.Auth != nil && !r.AuthEnabled() {
+			missing = append(missing,
+				fmt.Sprintf("%s (%s) 鉴权配置不完整（用户名或密码为空）", r.Name, r.Hostname))
+			continue
+		}
 		if !r.AuthEnabled() {
 			continue
 		}
@@ -125,10 +137,21 @@ func checkRoutesReady(routes []config.RouteConfig) error {
 				fmt.Sprintf("%s (%s) 无法推导鉴权代理端口", r.Name, r.Hostname))
 			continue
 		}
-		if checked[port] {
+		binding := portBinding{
+			routeName: r.Name,
+			service:   strings.TrimSpace(r.Service),
+			user:      r.Auth.Username,
+			pass:      r.Auth.Password,
+			key:       strings.TrimSpace(r.Auth.SigningKey),
+		}
+		if prev, ok := checked[port]; ok {
+			if prev.service != binding.service || prev.user != binding.user || prev.pass != binding.pass || prev.key != binding.key {
+				missing = append(missing,
+					fmt.Sprintf("%s (%s) 与路由 %s 共用鉴权代理端口 %d 但上游或凭据不同", r.Name, r.Hostname, prev.routeName, port))
+			}
 			continue
 		}
-		checked[port] = true
+		checked[port] = binding
 		if !authproxy.Probe(port) {
 			missing = append(missing,
 				fmt.Sprintf("%s (%s) 端口 %d 未就绪或已被其它进程占用", r.Name, r.Hostname, port))
@@ -142,14 +165,38 @@ func checkRoutesReady(routes []config.RouteConfig) error {
 	return nil
 }
 
+func toCFOriginRequest(o *config.OriginRequestConfig) *cfapi.OriginRequest {
+	if o == nil || o.IsEmpty() {
+		return nil
+	}
+	return &cfapi.OriginRequest{
+		NoTLSVerify:          o.NoTLSVerify,
+		HTTPHostHeader:       o.HTTPHostHeader,
+		OriginServerName:     o.OriginServerName,
+		ConnectTimeout:       o.ConnectTimeout,
+		NoHappyEyeballs:      o.NoHappyEyeballs,
+		KeepAliveConnections: o.KeepAliveConnections,
+	}
+}
+
 // rulesFrom 把路由视图转换成可推送的规则（跳过没有 hostname 的项）。
+// 注意：启用了本地鉴权代理的路由，cloudflared 连接的是本地 HTTP 鉴权代理，
+// 回源 HTTPS 选项（如 NoTLSVerify/HTTPHostHeader）由 authproxy 负责，不在 cloudflared 侧重复透传以免干扰本地 HTTP 代理。
 func rulesFrom(routes []config.RouteConfig) []cfapi.IngressRule {
 	rules := make([]cfapi.IngressRule, 0, len(routes))
 	for _, r := range routes {
 		if strings.TrimSpace(r.Hostname) == "" {
 			continue
 		}
-		rules = append(rules, cfapi.IngressRule{Hostname: r.Hostname, Service: r.Service})
+		var or *cfapi.OriginRequest
+		if !r.AuthEnabled() {
+			or = toCFOriginRequest(r.OriginRequest)
+		}
+		rules = append(rules, cfapi.IngressRule{
+			Hostname:      r.Hostname,
+			Service:       r.Service,
+			OriginRequest: or,
+		})
 	}
 	return rules
 }
@@ -168,8 +215,10 @@ func PushWith(ctx context.Context, cfg *config.Config, tunnelID string, opts Opt
 	var tunnel *config.TunnelConfig
 	if tunnelID != "" {
 		tunnel = cfg.FindTunnel(tunnelID)
-	}
-	if tunnel == nil {
+		if tunnel == nil {
+			return fmt.Errorf("未找到隧道: %s", tunnelID)
+		}
+	} else {
 		tunnel = cfg.ActiveTunnel()
 	}
 	if tunnel == nil {
@@ -183,7 +232,11 @@ func PushWith(ctx context.Context, cfg *config.Config, tunnelID string, opts Opt
 			if strings.TrimSpace(r.Hostname) == "" {
 				continue
 			}
-			cfRules = append(cfRules, cfapi.IngressRule{Hostname: r.Hostname, Service: r.Service})
+			cfRules = append(cfRules, cfapi.IngressRule{
+				Hostname:      r.Hostname,
+				Service:       r.Service,
+				OriginRequest: toCFOriginRequest(r.OriginRequest),
+			})
 		}
 	} else {
 		// 正常路径：代理未就绪时直接失败，绝不推出一份会绕过认证的规则
@@ -192,9 +245,6 @@ func PushWith(ctx context.Context, cfg *config.Config, tunnelID string, opts Opt
 		if err != nil {
 			return err
 		}
-	}
-	if len(cfRules) == 0 {
-		return nil
 	}
 
 	client := cfapi.New(cfg.Auth.APIToken, cfg.Auth.AccountID)

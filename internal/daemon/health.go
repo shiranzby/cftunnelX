@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"sort"
 	"sync"
 	"time"
 
 	"github.com/shiranzby/cftunnelX/internal/cfapi"
 	"github.com/shiranzby/cftunnelX/internal/config"
+	"github.com/shiranzby/cftunnelX/internal/notify"
 )
 
 // 隧道健康探测与自愈。
@@ -86,6 +88,8 @@ var (
 	RestartGrace = 5 * time.Second
 	// EdgeProbeTimeout 边缘连通性探测超时。
 	EdgeProbeTimeout = 3 * time.Second
+	// RateLimitBackoff 收到 Cloudflare API 429 限流后暂停探测该隧道的时长。
+	RateLimitBackoff = 60 * time.Second
 	// configTTL 配置缓存有效期。3 秒轮询没必要每次都读盘解析 YAML。
 	configTTL = 15 * time.Second
 
@@ -95,11 +99,24 @@ var (
 	edgeProbePort = "7844"
 )
 
+// HealthEvent 记录单次健康状态变更或自愈重启事件（用于面板时间线与告警）。
+type HealthEvent struct {
+	Time       string       `json:"time"`
+	TunnelID   string       `json:"tunnel_id"`
+	TunnelName string       `json:"tunnel_name,omitempty"`
+	Type       string       `json:"type"` // state_change | self_heal_restart
+	From       TunnelHealth `json:"from,omitempty"`
+	To         TunnelHealth `json:"to,omitempty"`
+	Detail     string       `json:"detail,omitempty"`
+}
+
 // healthEntry 单条隧道的探测状态。所有字段受 healthMonitor.mu 保护。
 type healthEntry struct {
+	tunnelName     string
 	state          TunnelHealth
 	stateSince     time.Time // 进入当前状态的时间
 	connectors     int       // 活动连接数；-1 表示未知
+	colos          []string  // 当前接入的 Cloudflare 边缘节点（去重排序，如 ["hkg04","lax13"]）
 	lastRegistered time.Time // 最近一次确认有连接的时间
 	lastChecked    time.Time
 	detail         string      // 判定依据，便于排查
@@ -109,16 +126,18 @@ type healthEntry struct {
 	graceUntil    time.Time // 在此之前不做重启决策（等 cloudflared 注册）
 	restarting    bool      // 重启进行中，避免并发重复触发
 
-	restartStreak  int       // 自上次稳定健康以来已自动重启的次数，用于退避
-	nextRestartAt  time.Time // 退避窗口：在此之前不再重启
-	healthySince   time.Time // 连续 healthy 的起点，用于清零 restartStreak
-	lastBackoffLog time.Time // 退避日志节流
+	restartStreak    int       // 自上次稳定健康以来已自动重启的次数，用于退避
+	nextRestartAt    time.Time // 退避窗口：在此之前不再重启
+	healthySince     time.Time // 连续 healthy 的起点，用于清零 restartStreak
+	lastBackoffLog   time.Time // 退避日志节流
+	rateLimitedUntil time.Time // 限流退避窗口：在此之前跳过 API 探测
 }
 
 // HealthSnapshot 是对外暴露的只读快照。
 type HealthSnapshot struct {
 	Health           TunnelHealth `json:"health"`
 	Connectors       int          `json:"connectors"`
+	Colos            []string     `json:"colos,omitempty"`
 	LastRegisteredAt string       `json:"last_registered_at"`
 	LastCheckedAt    string       `json:"last_checked_at"`
 	RestartCount24h  int          `json:"restart_count_24h"`
@@ -129,8 +148,9 @@ type HealthSnapshot struct {
 // healthMonitor 是全局单例：探测器在后台写，HTTP handler 只读快照。
 // 读路径只做内存拷贝，保证 /api/status 仍然秒回。
 type healthMonitor struct {
-	mu      sync.RWMutex
-	entries map[string]*healthEntry
+	mu           sync.RWMutex
+	entries      map[string]*healthEntry
+	recentEvents []HealthEvent // 最近 20 条状态变更/自愈时间线（最新在末尾）
 
 	startOnce sync.Once
 	stopOnce  sync.Once
@@ -145,11 +165,15 @@ type healthMonitor struct {
 	clientMu  sync.Mutex
 	client    *cfapi.Client
 	clientKey string
+
+	// 告警推送器（含冷却去重）
+	notifier *notify.Dispatcher
 }
 
 var monitor = &healthMonitor{
-	entries: make(map[string]*healthEntry),
-	stopCh:  make(chan struct{}),
+	entries:  make(map[string]*healthEntry),
+	stopCh:   make(chan struct{}),
+	notifier: notify.NewDispatcher(),
 }
 
 // StartHealthMonitor 启动后台探测循环。可重复调用，只有首次生效。
@@ -265,10 +289,21 @@ func (m *healthMonitor) getClient(cfg *config.Config) *cfapi.Client {
 func (m *healthMonitor) probeOne(client *cfapi.Client, t config.TunnelConfig) {
 	now := time.Now()
 
+	// 记录隧道名称以便告警和时间线展示可读名称
+	m.mu.Lock()
+	m.entryLocked(t.ID).tunnelName = t.Name
+	m.mu.Unlock()
+
+	// 重启进行中时跳过 !RunningTunnel 判定，避免中途重置 stateSince / OutageSeconds
+	if m.isRestarting(t.ID) {
+		return
+	}
+
 	// 进程不在：不调 API，直接 unknown（运行态由 running 字段表达）
 	if !RunningTunnel(t.ID) {
+		m.setColos(t.ID, nil)
 		m.apply(t.ID, HealthUnknown, -1, now, "进程未运行")
-		m.resetStreak(t.ID)
+		m.markNotRunning(t.ID)
 		return
 	}
 
@@ -280,7 +315,15 @@ func (m *healthMonitor) probeOne(client *cfapi.Client, t config.TunnelConfig) {
 	// 首次发现该隧道在运行 → 给 cloudflared 留出注册时间
 	m.startGraceIfNeeded(t.ID, now)
 
+	if m.inRateLimitBackoff(t.ID, now) {
+		return
+	}
+
 	res := probeTunnel(client, t.ID)
+	if res.rateLimited {
+		m.setRateLimitBackoff(t.ID, now)
+	}
+	m.setColos(t.ID, res.colos)
 	m.apply(t.ID, res.state, res.connectors, now, res.detail)
 
 	if res.state != HealthStalled {
@@ -295,9 +338,11 @@ func (m *healthMonitor) probeOne(client *cfapi.Client, t config.TunnelConfig) {
 
 // probeResult 一次探测的原始结论，不涉及状态机。
 type probeResult struct {
-	state      TunnelHealth
-	connectors int
-	detail     string
+	state       TunnelHealth
+	connectors  int
+	colos       []string
+	detail      string
+	rateLimited bool
 }
 
 // probeTunnel 只回答"现在是什么状态"，不修改任何状态、不做自愈。
@@ -312,9 +357,21 @@ func probeTunnel(client *cfapi.Client, tunnelID string) probeResult {
 	}
 
 	if len(conns) > 0 {
-		return probeResult{HealthHealthy, len(conns), ""}
+		seen := make(map[string]struct{}, len(conns))
+		colos := make([]string, 0, len(conns))
+		for _, c := range conns {
+			if c.ColoName == "" {
+				continue
+			}
+			if _, ok := seen[c.ColoName]; !ok {
+				seen[c.ColoName] = struct{}{}
+				colos = append(colos, c.ColoName)
+			}
+		}
+		sort.Strings(colos)
+		return probeResult{state: HealthHealthy, connectors: len(conns), colos: colos}
 	}
-	return probeResult{HealthStalled, 0, "api_ok=true, connectors=0，进程在运行但没有任何活动连接"}
+	return probeResult{state: HealthStalled, connectors: 0, detail: "api_ok=true, connectors=0，进程在运行但没有任何活动连接"}
 }
 
 // classifyAPIError 把"查询连接数失败"翻译成健康态。
@@ -322,57 +379,109 @@ func probeTunnel(client *cfapi.Client, tunnelID string) probeResult {
 // 这是整套自愈里最关键的一次判断：判错会直接导致误重启（把健康隧道打死）
 // 或该重启时不动（隧道长期不可用）。因此单独拆成纯函数并用单测锁定每种组合。
 //
-//	权限不足 / 隧道已删除            → unknown（重启解决不了，绝不自愈）
-//	其余错误 + 边缘可达               → stalled（我方连接坏了，重启有效）
+//	权限不足 / 隧道已删除 / API 限流  → unknown（重启解决不了，绝不自愈）
+//	其余错误 + 边缘可达               → unknown（API 不可达无法确认连接数，且边缘通说明隧道可能仍可用，绝不误杀）
 //	其余错误 + 边缘也不可达           → blocked（外部阻断，重启无效且有害）
 func classifyAPIError(err error, edgeOK bool) probeResult {
 	if cfapi.IsAuthError(err) {
-		return probeResult{HealthUnknown, -1,
-			fmt.Sprintf("api_ok=false, 凭据或权限不足，无法探测连接: %v", err)}
+		return probeResult{state: HealthUnknown, connectors: -1,
+			detail: fmt.Sprintf("api_ok=false, 凭据或权限不足，无法探测连接: %v", err)}
 	}
 	if cfapi.IsTunnelNotFound(err) {
-		return probeResult{HealthUnknown, -1,
-			fmt.Sprintf("api_ok=false, 隧道在 Cloudflare 侧不存在: %v", err)}
+		return probeResult{state: HealthUnknown, connectors: -1,
+			detail: fmt.Sprintf("api_ok=false, 隧道在 Cloudflare 侧不存在: %v", err)}
+	}
+	if cfapi.IsRateLimited(err) {
+		return probeResult{state: HealthUnknown, connectors: -1,
+			detail:      fmt.Sprintf("api_ok=false, Cloudflare API 限流，暂停探测: %v", err),
+			rateLimited: true}
 	}
 	if edgeOK {
-		return probeResult{HealthStalled, -1,
-			fmt.Sprintf("api_ok=false, edge_reachable=true，按连接卡死处理: %v", err)}
+		return probeResult{state: HealthUnknown, connectors: -1,
+			detail: fmt.Sprintf("api_ok=false, edge_reachable=true，无法确认连接数，跳过重启: %v", err)}
 	}
-	return probeResult{HealthBlocked, -1,
-		fmt.Sprintf("api_ok=false, edge_reachable=false，外部阻断: %v", err)}
+	return probeResult{state: HealthBlocked, connectors: -1,
+		detail: fmt.Sprintf("api_ok=false, edge_reachable=false，外部阻断: %v", err)}
 }
 
 // edgeReachable 判断本机能否建立到 Cloudflare 隧道边缘的 TCP 连接。
-// 只用于区分"我方连接坏了"与"根本连不出去"，因此用短超时。
+// 直接按域名拨号以启用 Go 内置的 RFC 6555 Happy Eyeballs 双栈回退，
+// 避免 IPv6 黑洞按顺序耗尽整个 EdgeProbeTimeout 导致误判 IPv4 不可达。
 func edgeReachable() bool {
 	ctx, cancel := context.WithTimeout(context.Background(), EdgeProbeTimeout)
 	defer cancel()
 
-	addrs, err := net.DefaultResolver.LookupHost(ctx, edgeProbeHost)
-	if err != nil || len(addrs) == 0 {
+	d := net.Dialer{Timeout: EdgeProbeTimeout}
+	conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(edgeProbeHost, edgeProbePort))
+	if err != nil {
 		return false
 	}
-	for _, addr := range addrs {
-		d := net.Dialer{Timeout: EdgeProbeTimeout}
-		conn, derr := d.DialContext(ctx, "tcp", net.JoinHostPort(addr, edgeProbePort))
-		if derr == nil {
-			_ = conn.Close()
-			return true
-		}
+	_ = conn.Close()
+	return true
+}
+
+func (m *healthMonitor) setColos(tunnelID string, colos []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e := m.entryLocked(tunnelID)
+	if len(colos) == 0 {
+		e.colos = nil
+		return
 	}
-	return false
+	cp := make([]string, len(colos))
+	copy(cp, colos)
+	e.colos = cp
+}
+
+func (m *healthMonitor) appendEventLocked(ev HealthEvent) {
+	m.recentEvents = append(m.recentEvents, ev)
+	const maxEvents = 20
+	if len(m.recentEvents) > maxEvents {
+		m.recentEvents = append([]HealthEvent(nil), m.recentEvents[len(m.recentEvents)-maxEvents:]...)
+	}
+}
+
+func (m *healthMonitor) dispatchAlertAsync(ev notify.Event) {
+	if m.notifier == nil {
+		return
+	}
+	cfg := m.loadConfig()
+	if cfg == nil || !cfg.Notify.Enabled || len(cfg.Notify.Channels) == 0 {
+		return
+	}
+	nc := cfg.Notify
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if errs := m.notifier.Dispatch(ctx, nc, ev); len(errs) > 0 {
+			logf("告警推送部分失败: %v", errs)
+		}
+	}()
 }
 
 // apply 写入一次探测结果，处理"进入状态"的时间戳。
 func (m *healthMonitor) apply(tunnelID string, state TunnelHealth, connectors int, now time.Time, detail string) {
 	changed := false
+	var prevState TunnelHealth
+	var tunnelName string
 
 	m.mu.Lock()
 	e := m.entryLocked(tunnelID)
+	prevState = e.state
+	tunnelName = e.tunnelName
 	if e.state != state {
 		e.state = state
 		e.stateSince = now
 		changed = true
+		m.appendEventLocked(HealthEvent{
+			Time:       now.UTC().Format(time.RFC3339),
+			TunnelID:   tunnelID,
+			TunnelName: tunnelName,
+			Type:       "state_change",
+			From:       prevState,
+			To:         state,
+			Detail:     detail,
+		})
 	}
 	e.connectors = connectors
 	e.lastChecked = now
@@ -400,9 +509,38 @@ func (m *healthMonitor) apply(tunnelID string, state TunnelHealth, connectors in
 		logf("隧道 %s 已持续健康 %s，退出退避（下次断连将立即重启）", tunnelID, HealthyStableFor)
 	}
 
-	// 日志放在锁外：logf 会做磁盘写入，持锁调用会拖慢 /api/status 的快照读。
+	// 日志与告警放在锁外：避免拖慢 /api/status 的快照读。
 	if changed {
 		logf("隧道 %s 健康状态变更: %s（连接 %d）%s", tunnelID, state, connectors, detail)
+		name := tunnelName
+		if name == "" {
+			name = tunnelID
+		}
+		if state == HealthStalled || state == HealthBlocked {
+			m.dispatchAlertAsync(notify.Event{
+				Type:       "health_degraded",
+				Severity:   "critical",
+				TunnelID:   tunnelID,
+				TunnelName: name,
+				FromState:  string(prevState),
+				ToState:    string(state),
+				Title:      fmt.Sprintf("隧道 %s 健康异常 (%s)", name, state),
+				Message:    detail,
+				Time:       now,
+			})
+		} else if state == HealthHealthy && (prevState == HealthStalled || prevState == HealthBlocked) {
+			m.dispatchAlertAsync(notify.Event{
+				Type:       "health_recovered",
+				Severity:   "info",
+				TunnelID:   tunnelID,
+				TunnelName: name,
+				FromState:  string(prevState),
+				ToState:    string(state),
+				Title:      fmt.Sprintf("隧道 %s 已恢复健康", name),
+				Message:    fmt.Sprintf("当前活动连接数: %d", connectors),
+				Time:       now,
+			})
+		}
 	}
 }
 
@@ -424,6 +562,39 @@ func (m *healthMonitor) resetStreak(tunnelID string) {
 	if e, ok := m.entries[tunnelID]; ok {
 		e.stalledStreak = 0
 	}
+}
+
+// markNotRunning 在隧道进程未运行时重置运行期状态，
+// 确保下次重新拉起时 startGraceIfNeeded 能重新授予完整的注册宽限。
+func (m *healthMonitor) markNotRunning(tunnelID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if e, ok := m.entries[tunnelID]; ok {
+		e.stalledStreak = 0
+		e.graceUntil = time.Time{}
+		e.rateLimitedUntil = time.Time{}
+	}
+}
+
+func (m *healthMonitor) isRestarting(tunnelID string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	e, ok := m.entries[tunnelID]
+	return ok && e.restarting
+}
+
+func (m *healthMonitor) inRateLimitBackoff(tunnelID string, now time.Time) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	e, ok := m.entries[tunnelID]
+	return ok && now.Before(e.rateLimitedUntil)
+}
+
+func (m *healthMonitor) setRateLimitBackoff(tunnelID string, now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e := m.entryLocked(tunnelID)
+	e.rateLimitedUntil = now.Add(RateLimitBackoff)
 }
 
 // markStalled 累加连续 stalled 次数，并判断当前是否应当重启。
@@ -520,7 +691,52 @@ func (m *healthMonitor) restartTunnel(tunnelID, token string) {
 		return
 	}
 
-	m.recordRestart(tunnelID, time.Now())
+	now := time.Now()
+	m.recordRestart(tunnelID, now)
+	m.mu.Lock()
+	e := m.entryLocked(tunnelID)
+	tName := e.tunnelName
+	count24h := countRecent(e.restartTimes, now)
+	m.appendEventLocked(HealthEvent{
+		Time:       now.UTC().Format(time.RFC3339),
+		TunnelID:   tunnelID,
+		TunnelName: tName,
+		Type:       "self_heal_restart",
+		From:       HealthStalled,
+		To:         HealthStalled,
+		Detail:     fmt.Sprintf("触发自动重启（24h 内第 %d 次）", count24h),
+	})
+	m.mu.Unlock()
+
+	if tName == "" {
+		tName = tunnelID
+	}
+	threshold := 5
+	if cfg := m.loadConfig(); cfg != nil && cfg.Notify.RestartThreshold24h > 0 {
+		threshold = cfg.Notify.RestartThreshold24h
+	}
+	if count24h >= threshold {
+		m.dispatchAlertAsync(notify.Event{
+			Type:       "restart_threshold",
+			Severity:   "critical",
+			TunnelID:   tunnelID,
+			TunnelName: tName,
+			Title:      fmt.Sprintf("隧道 %s 24h 重启达阈值 (%d 次)", tName, count24h),
+			Message:    "建议排查本地出口网络或 Cloudflare 边缘连通性",
+			Time:       now,
+		})
+	} else {
+		m.dispatchAlertAsync(notify.Event{
+			Type:       "self_heal_restart",
+			Severity:   "warning",
+			TunnelID:   tunnelID,
+			TunnelName: tName,
+			Title:      fmt.Sprintf("隧道 %s 触发自愈重启", tName),
+			Message:    fmt.Sprintf("24h 内第 %d 次重启", count24h),
+			Time:       now,
+		})
+	}
+
 	logf("隧道 %s 连接中断（stalled），立即重启该隧道", tunnelID)
 
 	if pid := TunnelPID(tunnelID); pid > 0 {
@@ -585,9 +801,14 @@ func (m *healthMonitor) snapshot(tunnelID string) HealthSnapshot {
 		}
 	}
 
+	var colosCopy []string
+	if len(e.colos) > 0 {
+		colosCopy = append([]string(nil), e.colos...)
+	}
 	snap := HealthSnapshot{
 		Health:          e.state,
 		Connectors:      e.connectors,
+		Colos:           colosCopy,
 		RestartCount24h: countRecent(e.restartTimes, now),
 		Detail:          e.detail,
 	}
@@ -658,8 +879,11 @@ func (m *healthMonitor) overall() OverallHealth {
 			}
 			continue
 		}
-		if rank(e.state) > rank(worst) {
+		if r := rank(e.state); r > rank(worst) {
 			worst = e.state
+			worstSince = e.stateSince
+		} else if r == rank(worst) && !e.stateSince.IsZero() && (worstSince.IsZero() || e.stateSince.Before(worstSince)) {
+			// 同级别取最早进入异常的时间，避免 Go map 遍历顺序导致 OverallHealth.Since 抖动
 			worstSince = e.stateSince
 		}
 	}
@@ -674,9 +898,26 @@ func (m *healthMonitor) overall() OverallHealth {
 		return OverallHealth{State: HealthUnknown}
 	}
 
-	out := OverallHealth{State: worst, Since: worstSince.UTC().Format(time.RFC3339)}
-	if isOutage(worst) && !worstSince.IsZero() {
-		out.OutageSeconds = int64(now.Sub(worstSince).Seconds())
+	out := OverallHealth{State: worst}
+	if !worstSince.IsZero() {
+		out.Since = worstSince.UTC().Format(time.RFC3339)
+		if isOutage(worst) {
+			out.OutageSeconds = int64(now.Sub(worstSince).Seconds())
+		}
+	}
+	return out
+}
+
+// RecentHealthEvents 返回最近的状态变更与自愈时间线（最新在前）。
+func RecentHealthEvents() []HealthEvent {
+	monitor.mu.RLock()
+	defer monitor.mu.RUnlock()
+	if len(monitor.recentEvents) == 0 {
+		return nil
+	}
+	out := make([]HealthEvent, len(monitor.recentEvents))
+	for i := range monitor.recentEvents {
+		out[len(monitor.recentEvents)-1-i] = monitor.recentEvents[i]
 	}
 	return out
 }

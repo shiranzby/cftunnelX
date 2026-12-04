@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/huh"
 	"github.com/shiranzby/cftunnelX/internal/authproxy"
@@ -64,6 +65,7 @@ func runWizard(cmd *cobra.Command, args []string) error {
 		err := huh.NewForm(
 			huh.NewGroup(
 				huh.NewInput().Title("API Token").Value(&apiToken).
+					EchoMode(huh.EchoModePassword).
 					Placeholder("从 https://dash.cloudflare.com/profile/api-tokens 创建"),
 				huh.NewInput().Title("Account ID").Value(&accountID).
 					Placeholder("32位字符，从 Cloudflare  dashboard 获取"),
@@ -149,7 +151,12 @@ func runWizard(cmd *cobra.Command, args []string) error {
 	// 启动 tunnel（如果未运行）
 	if active := cfg.ActiveTunnel(); active != nil && !daemon.RunningTunnel(active.ID) {
 		fmt.Println("📋 第3步: 启动 Tunnel")
-		go daemon.StartTunnel(active.ID, active.Token)
+		if err := daemon.StartTunnel(active.ID, active.Token); err != nil {
+			return fmt.Errorf("启动 Tunnel 失败: %w", err)
+		}
+		if err := daemon.WaitTunnelStable(active.ID, 6*time.Second); err != nil {
+			return fmt.Errorf("Tunnel 启动后未稳定运行: %w", err)
+		}
 		fmt.Println("✓ Tunnel 已启动")
 		fmt.Println()
 	}
@@ -185,6 +192,27 @@ func runWizard(cmd *cobra.Command, args []string) error {
 	if domain == "" || port == "" {
 		return fmt.Errorf("域名和端口不能为空")
 	}
+	portNum, err := validatePortStr(port)
+	if err != nil {
+		return err
+	}
+
+	var authCfg *config.AuthProxy
+	if wizardAuth != "" {
+		user, pass, err := parseAuth(wizardAuth)
+		if err != nil {
+			return err
+		}
+		hashedPass, err := config.HashPassword(pass)
+		if err != nil {
+			return err
+		}
+		authCfg = &config.AuthProxy{
+			Username:   user,
+			Password:   hashedPass,
+			SigningKey: hex.EncodeToString(authproxy.RandomKey()),
+		}
+	}
 
 	// 生成路由名称
 	if routeName == "" {
@@ -204,7 +232,7 @@ func runWizard(cmd *cobra.Command, args []string) error {
 
 	// 127.0.0.1 而非 localhost：Linux 上 localhost 优先解析为 ::1，
 	// 服务只监听 IPv4 时 cloudflared 连 ::1 会 connection refused，表现为 502。
-	service := "http://127.0.0.1:" + port
+	service := fmt.Sprintf("http://127.0.0.1:%d", portNum)
 
 	fmt.Printf("正在添加路由: %s -> %s\n", domain, service)
 
@@ -214,12 +242,25 @@ func runWizard(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	// 创建 DNS CNAME 记录
+	// 创建或更新 DNS CNAME 记录
 	target := cfg.ActiveTunnelID() + ".cfargotunnel.com"
-	fmt.Printf("正在创建 DNS 记录: %s -> %s\n", domain, target)
-	recordID, err := client.CreateCNAME(ctx, zone.ID, domain, target)
+	existingRecordID, err := client.FindDNSRecord(ctx, zone.ID, domain)
 	if err != nil {
 		return err
+	}
+	var recordID string
+	if existingRecordID != "" {
+		fmt.Printf("DNS 记录已存在，正在更新: %s -> %s\n", domain, target)
+		if err := client.UpdateCNAME(ctx, zone.ID, existingRecordID, domain, target); err != nil {
+			return err
+		}
+		recordID = existingRecordID
+	} else {
+		fmt.Printf("正在创建 DNS 记录: %s -> %s\n", domain, target)
+		recordID, err = client.CreateCNAME(ctx, zone.ID, domain, target)
+		if err != nil {
+			return err
+		}
 	}
 
 	// 构建路由配置
@@ -229,20 +270,11 @@ func runWizard(cmd *cobra.Command, args []string) error {
 		Service:     service,
 		ZoneID:      zone.ID,
 		DNSRecordID: recordID,
+		Auth:        authCfg,
 	}
 
-	// 密码保护
-	if wizardAuth != "" {
-		user, pass, err := parseAuth(wizardAuth)
-		if err != nil {
-			return err
-		}
-		route.Auth = &config.AuthProxy{
-			Username:   user,
-			Password:   pass,
-			SigningKey: hex.EncodeToString(authproxy.RandomKey()),
-		}
-		fmt.Printf("✓ 已启用密码保护: %s\n", wizardAuth)
+	if authCfg != nil {
+		fmt.Printf("✓ 已启用密码保护: %s\n", domain)
 	}
 
 	// 保存路由
@@ -251,9 +283,19 @@ func runWizard(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	if authCfg != nil {
+		if _, err := daemon.StartAuthProxies(cfg); err != nil {
+			cfg.RemoveRoute(routeName)
+			_ = cfg.Save()
+			return fmt.Errorf("启动鉴权代理失败: %w", err)
+		}
+	}
+
 	// 推送 ingress
 	fmt.Println("正在同步 ingress 配置...")
 	if err := pushIngress(client, ctx, cfg); err != nil {
+		cfg.RemoveRoute(routeName)
+		_ = cfg.Save()
 		return fmt.Errorf("推送 ingress 失败: %w", err)
 	}
 

@@ -26,22 +26,9 @@ func IsWSL() bool {
 	return false
 }
 
-// HasSystemd 判断当前系统是否真的在用 systemd 作为 init。
-//
-// 注意：仅判断 `systemctl` 是否存在是不够的 —— WSL1 与部分容器里
-// 可能装了 systemctl 却没有 PID 1 的 systemd，此时 `systemctl enable`
-// 会以 "System has not been booted with systemd as init system" 失败。
-// 因此优先看 /run/systemd/system 是否存在，其次才回退到命令探测。
+// HasSystemd 判断当前系统是否真的在用 systemd 作为 init（标准的 sd_booted 检查）。
 func HasSystemd() bool {
-	if _, err := os.Stat("/run/systemd/system"); err == nil {
-		return true
-	}
-	if IsWSL() {
-		// WSL1 恒无 systemd；WSL2 只有在 /etc/wsl.conf 里显式开启才会创建
-		// /run/systemd/system，上面已检查过，这里直接判定为否。
-		return false
-	}
-	_, err := exec.LookPath("systemctl")
+	_, err := os.Stat("/run/systemd/system")
 	return err == nil
 }
 
@@ -94,19 +81,25 @@ func (m *Manual) Install(binPath, token string) error {
 	if err := os.MkdirAll(etcDir, 0700); err != nil {
 		return fmt.Errorf("创建 %s 失败: %w", etcDir, err)
 	}
+	envPath := filepath.Join(etcDir, TunnelServiceName+".env")
+	if err := os.WriteFile(envPath, []byte("TUNNEL_TOKEN="+shellQuote(token)+"\n"), 0600); err != nil {
+		return fmt.Errorf("写入凭据文件失败: %w", err)
+	}
 	script := `#!/bin/sh
 # cftunnelX 自动生成：在无 systemd / procd 的环境中后台拉起 Cloudflare 隧道
 # 手动启动: sh ` + LaunchScriptPath + `
 # 停止:     pkill -f cftunnelX-authproxy ; pkill -f 'cloudflared.*tunnel' || true
 set -e
-BIN="` + binPath + `"
-TOKEN="` + token + `"
+BIN=` + shellQuote(binPath) + `
+ENVFILE=` + shellQuote(envPath) + `
 LOGDIR=/var/log/cftunnelx
 mkdir -p "$LOGDIR"
+[ -f "$ENVFILE" ] && . "$ENVFILE"
+export TUNNEL_TOKEN
 
 # 先拉起鉴权代理：远端 ingress 指向的是它的端口，
 # 它不在就会出现 502（注意这是安全但不可用，认证并没有被绕过）。
-SELF="` + selfPath() + `"
+SELF=` + shellQuote(selfPath()) + `
 if [ -x "$SELF" ]; then
 	if command -v setsid >/dev/null 2>&1; then
 		setsid "$SELF" authproxy >>"$LOGDIR/authproxy.log" 2>&1 &
@@ -117,9 +110,9 @@ fi
 
 # setsid 让进程脱离当前会话，避免 shell 退出时被回收
 if command -v setsid >/dev/null 2>&1; then
-	setsid "$BIN" tunnel --protocol http2 run --token "$TOKEN" >>"$LOGDIR/tunnel.log" 2>&1 &
+	setsid "$BIN" tunnel --protocol http2 run >>"$LOGDIR/tunnel.log" 2>&1 &
 else
-	nohup "$BIN" tunnel --protocol http2 run --token "$TOKEN" >>"$LOGDIR/tunnel.log" 2>&1 &
+	nohup "$BIN" tunnel --protocol http2 run >>"$LOGDIR/tunnel.log" 2>&1 &
 fi
 echo "已后台启动鉴权代理与隧道，日志目录: $LOGDIR"
 `
@@ -166,25 +159,47 @@ func (m *Manual) Installed() bool {
 // manualInstallProgram 在无服务管理器的环境注册外部程序：
 // 生成同样的 setsid/nohup 启动脚本，并说明局限。
 func manualInstallProgram(p Program) error {
+	if !validServiceName(p.Name) {
+		return fmt.Errorf("服务名称无效: %q", p.Name)
+	}
 	if err := os.MkdirAll(etcDir, 0700); err != nil {
 		return fmt.Errorf("创建 %s 失败: %w", etcDir, err)
 	}
-	path := filepath.Join(etcDir, "start-"+p.Name+".sh")
-	args := ""
-	for _, a := range p.Args {
-		args += " \"" + a + "\""
+	var envLoad string
+	if len(p.Env) > 0 {
+		envPath := filepath.Join(etcDir, p.Name+".env")
+		var eb strings.Builder
+		var exports []string
+		for k, v := range p.Env {
+			if !validEnvKey(k) {
+				return fmt.Errorf("环境变量名无效: %q", k)
+			}
+			eb.WriteString(k + "=" + shellQuote(v) + "\n")
+			exports = append(exports, k)
+		}
+		if err := os.WriteFile(envPath, []byte(eb.String()), 0600); err != nil {
+			return fmt.Errorf("写入凭据文件失败: %w", err)
+		}
+		envLoad = "[ -f " + shellQuote(envPath) + " ] && . " + shellQuote(envPath) + "\nexport " + strings.Join(exports, " ") + "\n"
 	}
+	path := filepath.Join(etcDir, "start-"+p.Name+".sh")
+	var args strings.Builder
+	for _, a := range p.Args {
+		args.WriteByte(' ')
+		args.WriteString(shellQuote(a))
+	}
+	logFile := p.Name + ".log"
 	script := `#!/bin/sh
 # cftunnelX 自动生成：后台启动 ` + p.Name + `
 set -e
-LOGDIR=` + logDirOrDefault(p.LogDir) + `
+LOGDIR=` + shellQuote(logDirOrDefault(p.LogDir)) + `
 mkdir -p "$LOGDIR"
-if command -v setsid >/dev/null 2>&1; then
-	setsid "` + p.Path + `"` + args + ` >>"$LOGDIR/` + p.Name + `.log" 2>&1 &
+` + envLoad + `if command -v setsid >/dev/null 2>&1; then
+	setsid ` + shellQuote(p.Path) + args.String() + ` >>"$LOGDIR/` + logFile + `" 2>&1 &
 else
-	nohup "` + p.Path + `"` + args + ` >>"$LOGDIR/` + p.Name + `.log" 2>&1 &
+	nohup ` + shellQuote(p.Path) + args.String() + ` >>"$LOGDIR/` + logFile + `" 2>&1 &
 fi
-echo "已后台启动 ` + p.Name + `，日志: $LOGDIR/` + p.Name + `.log"
+echo "已后台启动 ` + p.Name + `，日志: $LOGDIR/` + logFile + `"
 `
 	if err := os.WriteFile(path, []byte(script), 0700); err != nil {
 		return fmt.Errorf("写入启动脚本失败: %w", err)

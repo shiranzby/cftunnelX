@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -28,6 +29,7 @@ var indexHTML []byte
 var logoPNG []byte
 
 type Server struct {
+	cfgMu   sync.Mutex
 	cfg     *config.Config
 	mux     *http.ServeMux
 	srv     *http.Server
@@ -68,12 +70,13 @@ func NewServer(cfg *config.Config, port string, version string) *Server {
 	// 桌面环境默认只监听回环；无图形界面的 Linux/OpenWrt 默认监听所有网卡，
 	// 否则用户从局域网根本打不开管理面板。
 	host := resolveListenHost(cfg, port)
-	logLine("WebUI 监听地址: %s:%s", host, port)
+	addr := net.JoinHostPort(host, port)
+	logLine("WebUI 监听地址: %s", addr)
 
 	s.stopCh = make(chan struct{})
 
 	s.srv = &http.Server{
-		Addr:              host + ":" + port,
+		Addr:              addr,
 		Handler:           s.authMiddleware(s.mux),
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       120 * time.Second,
@@ -162,6 +165,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/relay/rules/order", s.handleRelayRulesOrder)
 	s.mux.HandleFunc("/api/relay/up", s.handleRelayUp)
 	s.mux.HandleFunc("/api/relay/down", s.handleRelayDown)
+	s.mux.HandleFunc("/api/relay/reload", s.handleRelayReload)
+	s.mux.HandleFunc("/api/relay/profiles", s.handleRelayProfiles)
 	s.mux.HandleFunc("/api/relay/check", s.handleRelayCheck)
 	s.mux.HandleFunc("/api/relay/service", s.handleRelayService)
 	s.mux.HandleFunc("/api/relay/server", s.handleRelayServer)
@@ -173,6 +178,11 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/theme", s.handleTheme)
 	s.mux.HandleFunc("/api/version", s.handleVersion)
 	s.mux.HandleFunc("/api/logs", s.handleLogs)
+	s.mux.HandleFunc("/api/audit", s.handleAudit)
+	s.mux.HandleFunc("/api/notify", s.handleNotify)
+	s.mux.HandleFunc("/api/notify/test", s.handleNotifyTest)
+	s.mux.HandleFunc("/api/backup/export", s.handleBackupExport)
+	s.mux.HandleFunc("/api/backup/import", s.handleBackupImport)
 	s.mux.HandleFunc("/api/app/startup", s.handleAppStartup)
 	s.mux.HandleFunc("/api/service", s.handleService)
 	s.mux.HandleFunc("/api/terminal/exec", s.handleTerminalExec)
@@ -197,11 +207,12 @@ func (s *Server) Start() error {
 		return fmt.Errorf("端口 %s 已被占用且非 cftunnelX 实例: %w", port, err)
 	}
 
+	serveErrCh := make(chan error, 1)
 	go func() {
 		fmt.Printf("Web UI 启动在 http://%s\n", s.srv.Addr)
 		if serveErr := s.srv.Serve(listener); serveErr != nil && serveErr != http.ErrServerClosed {
-			// 不再使用 log.Fatalf：避免跳过所有 defer 清理直接退出进程
 			logLine("Web UI 服务异常退出: %v", serveErr)
+			serveErrCh <- serveErr
 		}
 	}()
 
@@ -213,18 +224,25 @@ func (s *Server) Start() error {
 	// 单看进程状态发现不了，必须查 Cloudflare API 的活动连接数。
 	daemon.StartHealthMonitor()
 
-	// 等待中断信号
+	// 等待中断信号或服务异常退出
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-	<-quit
+	defer signal.Stop(quit)
 
-	fmt.Println("\n正在关闭 Web UI...")
-	daemon.StopHealthMonitor()
-	close(s.stopCh)
+	select {
+	case <-quit:
+		fmt.Println("\n正在关闭 Web UI...")
+		daemon.StopHealthMonitor()
+		close(s.stopCh)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	return s.srv.Shutdown(ctx)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		return s.srv.Shutdown(ctx)
+	case serveErr := <-serveErrCh:
+		daemon.StopHealthMonitor()
+		close(s.stopCh)
+		return serveErr
+	}
 }
 
 // authProxyRetryDelay 鉴权代理自愈失败后的退避间隔。
@@ -326,23 +344,48 @@ func (s *Server) startAuthProxySupervisor() {
 				failures, lastErr, nextTryAt = 0, "", time.Time{}
 			}
 
-			// 2) 端口集合变化时同步 ingress（此时代理已确认就绪）
+			// 2) 端口集合变化时同步所有运行中的受影响隧道（此时代理已确认就绪）
 			key := fmt.Sprint(ports)
 			if key == lastPushed {
 				continue
 			}
-			t := cfg.ActiveTunnel()
-			if t == nil || !daemon.RunningTunnel(t.ID) {
-				continue
+			var targets []string
+			for _, tun := range cfg.Tunnels {
+				if tun.ID == "" || !daemon.RunningTunnel(tun.ID) {
+					continue
+				}
+				for _, rt := range tun.Routes {
+					if rt.AuthEnabled() {
+						targets = append(targets, tun.ID)
+						break
+					}
+				}
 			}
-			if err := ingress.Push(context.Background(), cfg, t.ID); err != nil {
+			if len(targets) == 0 {
+				if t := cfg.ActiveTunnel(); t != nil && daemon.RunningTunnel(t.ID) {
+					targets = []string{t.ID}
+				} else {
+					continue
+				}
+			}
+			var pushErr error
+			for _, tid := range targets {
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				err := ingress.Push(ctx, cfg, tid)
+				cancel()
+				if err != nil {
+					pushErr = err
+					break
+				}
+			}
+			if pushErr != nil {
 				// 推送失败也退避重试，不要每 15 秒打一次同样的错误
 				failures++
 				delay := authProxyRetryDelay(failures)
 				nextTryAt = time.Now().Add(delay)
-				if err.Error() != lastErr {
-					lastErr = err.Error()
-					logLine("ERROR 同步 ingress 失败（%s 后重试）：%v", delay, err)
+				if pushErr.Error() != lastErr {
+					lastErr = pushErr.Error()
+					logLine("ERROR 同步 ingress 失败（%s 后重试）：%v", delay, pushErr)
 				}
 				continue
 			}
@@ -393,11 +436,16 @@ func (s *Server) listenPort() string {
 	if s == nil || s.srv == nil {
 		return ""
 	}
-	port := s.srv.Addr
-	if strings.HasPrefix(port, ":") {
-		return port[1:]
+	if _, port, err := net.SplitHostPort(s.srv.Addr); err == nil {
+		return port
 	}
-	return port
+	return strings.TrimPrefix(s.srv.Addr, ":")
+}
+
+func (s *Server) setCfg(cfg *config.Config) {
+	s.cfgMu.Lock()
+	s.cfg = cfg
+	s.cfgMu.Unlock()
 }
 
 // --- 工具函数 ---
@@ -422,7 +470,7 @@ func (s *Server) reloadCfg() error {
 	if err != nil {
 		return err
 	}
-	s.cfg = cfg
+	s.setCfg(cfg)
 	return nil
 }
 

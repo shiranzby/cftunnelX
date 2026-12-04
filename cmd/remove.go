@@ -23,7 +23,21 @@ var removeCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		route := cfg.FindRoute(name)
+		var ownerID string
+		var route *config.RouteConfig
+		for i := range cfg.Tunnels {
+			for j := range cfg.Tunnels[i].Routes {
+				if cfg.Tunnels[i].Routes[j].Name == name {
+					ownerID = cfg.Tunnels[i].ID
+					r := cfg.Tunnels[i].Routes[j]
+					route = &r
+					break
+				}
+			}
+			if route != nil {
+				break
+			}
+		}
 		if route == nil {
 			return fmt.Errorf("路由 %s 不存在", name)
 		}
@@ -34,7 +48,7 @@ var removeCmd = &cobra.Command{
 		// 删除 DNS 记录
 		if route.DNSRecordID != "" && route.ZoneID != "" {
 			fmt.Printf("正在删除 DNS 记录 %s...\n", route.Hostname)
-			if err := client.DeleteDNSRecord(ctx, route.ZoneID, route.DNSRecordID); err != nil {
+			if err := client.DeleteDNSRecord(ctx, route.ZoneID, route.DNSRecordID); err != nil && !cfapi.IsDNSRecordNotFound(err) {
 				fmt.Printf("警告: 删除 DNS 记录失败: %v\n", err)
 			}
 		}
@@ -44,9 +58,13 @@ var removeCmd = &cobra.Command{
 			return err
 		}
 
-		// 推送 ingress 配置到远端
+		// 推送所属隧道的 ingress 配置到远端
 		fmt.Println("正在同步 ingress 配置...")
-		if err := pushIngress(client, ctx, cfg); err != nil {
+		owner := cfg.FindTunnel(ownerID)
+		if owner == nil {
+			owner = cfg.ActiveTunnel()
+		}
+		if err := pushTunnelIngress(client, ctx, owner); err != nil {
 			fmt.Printf("警告: 推送 ingress 失败: %v\n", err)
 		}
 

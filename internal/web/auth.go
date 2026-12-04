@@ -1,14 +1,118 @@
 package web
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
+	"sync"
+	"time"
 
+	"github.com/shiranzby/cftunnelX/internal/audit"
 	"github.com/shiranzby/cftunnelX/internal/config"
 )
+
+type webLoginAttempt struct {
+	count   int
+	resetAt time.Time
+}
+
+var (
+	webLoginMu       sync.Mutex
+	webLoginAttempts = make(map[string]*webLoginAttempt)
+)
+
+func allowWebLogin(key string) bool {
+	now := time.Now()
+	webLoginMu.Lock()
+	defer webLoginMu.Unlock()
+	if len(webLoginAttempts) > 1024 {
+		for k, a := range webLoginAttempts {
+			if now.After(a.resetAt) {
+				delete(webLoginAttempts, k)
+			}
+		}
+		if len(webLoginAttempts) > 1024 {
+			webLoginAttempts = make(map[string]*webLoginAttempt)
+		}
+	}
+	a, ok := webLoginAttempts[key]
+	if !ok || now.After(a.resetAt) {
+		return true
+	}
+	return a.count < 10
+}
+
+func recordWebLoginFailure(key string) {
+	now := time.Now()
+	webLoginMu.Lock()
+	defer webLoginMu.Unlock()
+	a, ok := webLoginAttempts[key]
+	if !ok || now.After(a.resetAt) {
+		webLoginAttempts[key] = &webLoginAttempt{count: 1, resetAt: now.Add(5 * time.Minute)}
+		return
+	}
+	a.count++
+}
+
+func clearWebLoginFailures(key string) {
+	webLoginMu.Lock()
+	delete(webLoginAttempts, key)
+	webLoginMu.Unlock()
+}
+
+func webClientKey(r *http.Request) string {
+	if ip := effectiveClientIP(r); ip != nil {
+		return ip.String()
+	}
+	return r.RemoteAddr
+}
+
+func constantTimeEqualStr(a, b string) bool {
+	ha := sha256.Sum256([]byte(a))
+	hb := sha256.Sum256([]byte(b))
+	return subtle.ConstantTimeCompare(ha[:], hb[:]) == 1
+}
+
+// isCrossSiteMutation 拦截跨站写请求（防浏览器 CSRF 攻击本机或局域网面板）。
+//
+// 浏览器从外部恶意网页向 127.0.0.1:7860 发起 no-cors POST 时会带上：
+//   - Sec-Fetch-Site: cross-site
+//   - Origin: https://evil.example（与 r.Host 不一致）
+//   - Content-Type: text/plain / application/x-www-form-urlencoded（CORS 简单请求）
+// 拦截上述特征即可彻底阻断浏览器 drive-by CSRF，同时不影响同源前端与本机 curl/CLI。
+func isCrossSiteMutation(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return false
+	}
+	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs == "cross-site" {
+		return true
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		if strings.EqualFold(origin, "null") {
+			return true
+		}
+		u, err := url.Parse(origin)
+		if err != nil || !strings.EqualFold(u.Host, r.Host) {
+			return true
+		}
+	}
+	// 非登录 API 拒绝浏览器 CORS-safelisted 的纯文本/表单写请求，防止绕过预检
+	if strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api/session" {
+		ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+		if semi := strings.IndexByte(ct, ';'); semi >= 0 {
+			ct = strings.TrimSpace(ct[:semi])
+		}
+		if ct == "text/plain" || ct == "application/x-www-form-urlencoded" || ct == "multipart/form-data" {
+			return true
+		}
+	}
+	return false
+}
 
 // isLocalRequest 判断请求是否来自本机浏览器。
 //
@@ -27,12 +131,15 @@ func isLocalRequest(r *http.Request) bool {
 
 // isLoopbackRemote 判断 TCP 对端地址是否为回环地址。
 func isLoopbackRemote(remoteAddr string) bool {
-	host := remoteAddr
-	if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
+	host := strings.TrimSpace(remoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
 	host = strings.Trim(host, "[]")
-	if host == "" || host == "localhost" {
+	if host == "" {
+		return false
+	}
+	if host == "localhost" {
 		return true
 	}
 	ip := net.ParseIP(host)
@@ -57,12 +164,9 @@ func forwardedClientHost(r *http.Request) string {
 	return ""
 }
 
-// noAuthPaths 不需要认证的资源/探测路径。配置类接口在远程认证开启后必须受保护。
+// noAuthPaths 不需要认证的资源/探测路径。所有修改配置的接口（含 /api/port、/api/theme）必须受认证保护。
 var noAuthPaths = map[string]bool{
-	"/api/theme":       true,
 	"/api/version":     true,
-	"/api/language":    true,
-	"/api/port":        true,
 	"/assets/logo.png": true,
 }
 
@@ -93,15 +197,17 @@ func isNoAuthPath(path string) bool {
 //     因此不能像桌面端那样只认回环；但公网来源仍然拒绝。
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if isLocalRequest(r) {
-			next.ServeHTTP(w, r)
+		if isCrossSiteMutation(r) {
+			writeError(w, http.StatusForbidden, "禁止跨站写请求")
 			return
 		}
-		// 登录端点本身必须免认证，否则未登录时无法提交凭据。
-		// 放在这里而不是 noAuthPaths，是因为那张表带前缀匹配，
-		// 收录 /api/session 会连带放行 /api/session/xxx 之类不存在的路径。
+		// 登录端点提前处理，确保本机与远程均可用（本机不会落入 404）
 		if r.URL.Path == "/api/session" {
 			s.handleSession(w, r)
+			return
+		}
+		if isLocalRequest(r) {
+			next.ServeHTTP(w, r)
 			return
 		}
 		// 非敏感的探测路径与静态资源放行
@@ -126,15 +232,25 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			}
 			user, pass, ok := r.BasicAuth()
 			if ok {
-				if subtle.ConstantTimeCompare([]byte(user), []byte(cfg.WebUI.Username)) == 1 &&
-					subtle.ConstantTimeCompare([]byte(pass), []byte(cfg.WebUI.Password)) == 1 {
+				ckey := webClientKey(r)
+				if !allowWebLogin(ckey) {
+					w.Header().Set("Retry-After", "300")
+					writeError(w, http.StatusTooManyRequests, "尝试次数过多，请稍后再试")
+					return
+				}
+				if constantTimeEqualStr(user, cfg.WebUI.Username) &&
+					config.VerifyPassword(cfg.WebUI.Password, pass) {
+					clearWebLoginFailures(ckey)
+					audit.Record(audit.Entry{IP: ckey, User: user, Action: "auth.basic_login", Status: "ok"})
 					// 页面导航场景：直接签发会话，避免登录后跳转又要求认证
 					if !strings.HasPrefix(r.URL.Path, "/api/") {
-						setSessionCookie(w, createSession(cfg.WebUI.Username, cfg.WebUI.Password))
+						setSessionCookie(w, r, createSession(cfg.WebUI.Username, cfg.WebUI.Password))
 					}
 					next.ServeHTTP(w, r)
 					return
 				}
+				recordWebLoginFailure(ckey)
+				audit.Record(audit.Entry{IP: ckey, User: user, Action: "auth.basic_login", Status: "denied", Detail: "invalid credentials"})
 				// 带了凭据但校验不通过：明确提示错误
 				denyUnauthorized(w, r, "账号或密码不正确")
 				return
@@ -151,7 +267,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		// 凭据只配了一半：属于配置错误，明确拒绝而不是静默放行。
 		// 旧行为下"只填密码不填用户名"会让远程请求落到免认证分支，
 		// 用户以为有密码保护，实际谁都能进。
-		if (strings.TrimSpace(cfg.WebUI.Username) == "") != (cfg.WebUI.Password == "") {
+		if (strings.TrimSpace(cfg.WebUI.Username) == "") != (strings.TrimSpace(cfg.WebUI.Password) == "") {
 			denyUnauthorized(w, r,
 				"管理用户名与密码只设置了一项，认证不会生效。请同时填写两者，或同时清空以关闭认证")
 			return
@@ -176,13 +292,15 @@ func hasWebCredentials(cfg *config.Config) bool {
 }
 
 // effectiveClientIP 返回用于访问控制的客户端 IP。
-// 隧道流量（回环连接 + 代理头）取代理头声明的真实客户端地址。
+// 隧道流量（回环连接 + 代理头）取代理头声明的真实客户端地址；
+// 若携带了代理头但无法解析为合法 IP，直接返回 nil（fail-closed，绝不回退到回环地址）。
 func effectiveClientIP(r *http.Request) net.IP {
 	if isLoopbackRemote(r.RemoteAddr) {
 		if h := forwardedClientHost(r); h != "" {
-			if ip := net.ParseIP(h); ip != nil {
-				return ip
+			if host, _, err := net.SplitHostPort(h); err == nil {
+				h = host
 			}
+			return net.ParseIP(strings.Trim(h, "[]"))
 		}
 	}
 	host := r.RemoteAddr
@@ -222,8 +340,27 @@ func denyUnauthorized(w http.ResponseWriter, r *http.Request, reason string) {
 // 而登录页跳转主页属于导航请求，不会携带 Authorization 头。
 // 用 Cookie 承载会话状态，导航与 fetch 才能同时通过认证。
 func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodDelete {
+		if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
+			revokeSessionToken(c.Value)
+		}
+		clearSessionCookie(w)
+		audit.Record(audit.Entry{IP: webClientKey(r), Action: "auth.logout", Status: "ok"})
+		writeOK(w, map[string]string{"status": "logged_out"})
+		return
+	}
 	if r.Method != http.MethodPost {
 		writeError(w, 405, "method not allowed")
+		return
+	}
+	ckey := webClientKey(r)
+	if !allowWebLogin(ckey) {
+		w.Header().Set("Retry-After", "300")
+		if strings.Contains(r.Header.Get("Accept"), "text/html") {
+			renderLoginPage(w, "尝试次数过多，请稍后再试")
+			return
+		}
+		writeError(w, http.StatusTooManyRequests, "尝试次数过多，请稍后再试")
 		return
 	}
 	cfg, err := config.Load()
@@ -231,6 +368,7 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "未配置管理账号密码")
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	if err := r.ParseForm(); err != nil {
 		writeError(w, 400, "请求格式错误")
 		return
@@ -238,14 +376,22 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	user := r.PostFormValue("username")
 	pass := r.PostFormValue("password")
 	// 本机来源同样允许登录，便于本地调试
-	if subtle.ConstantTimeCompare([]byte(user), []byte(cfg.WebUI.Username)) != 1 ||
-		subtle.ConstantTimeCompare([]byte(pass), []byte(cfg.WebUI.Password)) != 1 {
+	if !constantTimeEqualStr(user, cfg.WebUI.Username) ||
+		!config.VerifyPassword(cfg.WebUI.Password, pass) {
+		recordWebLoginFailure(ckey)
+		audit.Record(audit.Entry{IP: ckey, User: user, Action: "auth.login", Status: "denied", Detail: "invalid credentials"})
+		if strings.Contains(r.Header.Get("Accept"), "text/html") {
+			renderLoginPage(w, "账号或密码不正确")
+			return
+		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusUnauthorized)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": "账号或密码不正确"})
 		return
 	}
-	setSessionCookie(w, createSession(cfg.WebUI.Username, cfg.WebUI.Password))
+	clearWebLoginFailures(ckey)
+	audit.Record(audit.Entry{IP: ckey, User: user, Action: "auth.login", Status: "ok"})
+	setSessionCookie(w, r, createSession(cfg.WebUI.Username, cfg.WebUI.Password))
 	// 登录页是普通表单提交（action=/api/session），浏览器导航到本端点后
 	// 期望看到页面而不是 JSON。用 303 重定向回主页，
 	// 否则用户会停留在一段裸 JSON 上，以为登录失败。

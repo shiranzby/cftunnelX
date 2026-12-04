@@ -1,10 +1,11 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/sh
+set -eu
 
 # cftunnelX 中继服务端一键安装脚本
-# 用法: curl -fsSL https://raw.githubusercontent.com/shiranzby/cftunnelX/main/install-relay.sh | bash
+# 用法: curl -fsSL https://raw.githubusercontent.com/shiranzby/cftunnelX/master/install-relay.sh | sh
 #
-# 同时兼容普通 Linux 发行版（systemd）与 OpenWrt（procd）：
+# 同时兼容普通 Linux 发行版（systemd）与 OpenWrt（procd / BusyBox ash）：
+#   - 纯 POSIX sh，无 bash 数组等扩展语法
 #   - 下载工具自动选择 curl / wget / uclient-fetch（OpenWrt 默认不带 curl）
 #   - 服务注册自动选择 systemd 或 procd
 #   - 不依赖 xxd / install 等 BusyBox 可能缺失的命令
@@ -19,6 +20,14 @@ SERVICE_NAME="frps"
 info()  { printf '\033[0;32m[INFO]\033[0m %s\n' "$*"; }
 warn()  { printf '\033[1;33m[WARN]\033[0m %s\n' "$*"; }
 error() { printf '\033[0;31m[ERROR]\033[0m %s\n' "$*"; exit 1; }
+
+# 校验端口范围，防止 TOML 注入
+case "$BIND_PORT" in
+    ''|*[!0-9]*) error "无效端口 RELAY_PORT=$BIND_PORT（必须为 1-65535 的整数）" ;;
+esac
+if [ "$BIND_PORT" -lt 1 ] || [ "$BIND_PORT" -gt 65535 ]; then
+    error "无效端口 RELAY_PORT=$BIND_PORT（必须在 1-65535 之间）"
+fi
 
 # 检查 root
 if [ "$(id -u)" -ne 0 ]; then
@@ -78,29 +87,22 @@ info "架构: $ARCH -> frp_${FRP_ARCH}"
 FILENAME="frp_${FRP_VERSION}_linux_${FRP_ARCH}.tar.gz"
 DOWNLOAD_URL="https://github.com/fatedier/frp/releases/download/v${FRP_VERSION}/${FILENAME}"
 
-MIRRORS=(
-    "https://ghfast.top/"
-    "https://gh-proxy.com/"
-    "https://ghproxy.cn/"
-    ""
-)
-
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-download_ok=false
-for mirror in "${MIRRORS[@]}"; do
+download_ok=0
+for mirror in "https://ghfast.top/" "https://gh-proxy.com/" "https://ghproxy.cn/" ""; do
     url="${mirror}${DOWNLOAD_URL}"
     src="${mirror:-GitHub}"
     info "尝试下载: ${src} ..."
     if download "$url" "$TMP_DIR/$FILENAME"; then
-        download_ok=true
+        download_ok=1
         info "下载成功"
         break
     fi
     warn "下载失败，尝试下一个源..."
 done
-[ "$download_ok" = true ] || error "所有下载源均失败"
+[ "$download_ok" -eq 1 ] || error "所有下载源均失败"
 
 info "正在解压..."
 tar -xzf "$TMP_DIR/$FILENAME" -C "$TMP_DIR"
@@ -111,18 +113,20 @@ fi
 [ -n "$EXTRACT_DIR" ] && [ -d "$EXTRACT_DIR" ] || error "解压目录未找到"
 
 mkdir -p "$INSTALL_DIR"
-cp "$EXTRACT_DIR/frps" "$INSTALL_DIR/frps"
-chmod 0755 "$INSTALL_DIR/frps"
+cp "$EXTRACT_DIR/frps" "$INSTALL_DIR/.frps.new"
+chmod 0755 "$INSTALL_DIR/.frps.new"
+mv -f "$INSTALL_DIR/.frps.new" "$INSTALL_DIR/frps"
 info "frps 已安装到 $INSTALL_DIR/frps"
 
 # 生成随机 token（不依赖 xxd，BusyBox 的 od 一定存在）
 TOKEN=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
 
 mkdir -p "$CONFIG_DIR"
-cat > "$CONFIG_DIR/frps.toml" <<EOF
+(umask 077 && cat > "$CONFIG_DIR/frps.toml" <<EOF
 bindPort = ${BIND_PORT}
 auth.token = "${TOKEN}"
 EOF
+)
 chmod 600 "$CONFIG_DIR/frps.toml"
 info "配置文件: $CONFIG_DIR/frps.toml"
 

@@ -48,7 +48,25 @@ var destroyCmd = &cobra.Command{
 		// 停止运行中的进程
 		if daemon.RunningTunnel(tunnelID) {
 			fmt.Println("正在停止隧道...")
-			daemon.StopTunnel(tunnelID)
+			if err := daemon.StopTunnel(tunnelID); err != nil {
+				fmt.Printf("  警告: 停止隧道进程失败: %v\n", err)
+			}
+		}
+		otherNeedsAuth := false
+		for i := range cfg.Tunnels {
+			t := &cfg.Tunnels[i]
+			if t.ID == tunnelID || !daemon.RunningTunnel(t.ID) {
+				continue
+			}
+			for _, r := range t.Routes {
+				if r.AuthEnabled() {
+					otherNeedsAuth = true
+					break
+				}
+			}
+		}
+		if !otherNeedsAuth {
+			_ = daemon.StopAuthProxies()
 		}
 
 		client := cfapi.New(cfg.Auth.APIToken, cfg.Auth.AccountID)
@@ -58,7 +76,7 @@ var destroyCmd = &cobra.Command{
 		for _, r := range routes {
 			if r.DNSRecordID != "" && r.ZoneID != "" {
 				fmt.Printf("删除 DNS: %s\n", r.Hostname)
-				if err := client.DeleteDNSRecord(ctx, r.ZoneID, r.DNSRecordID); err != nil {
+				if err := client.DeleteDNSRecord(ctx, r.ZoneID, r.DNSRecordID); err != nil && !cfapi.IsDNSRecordNotFound(err) {
 					fmt.Printf("  警告: %v\n", err)
 				}
 			}
@@ -66,8 +84,8 @@ var destroyCmd = &cobra.Command{
 
 		// 删除隧道
 		fmt.Println("删除隧道...")
-		if err := client.DeleteTunnel(ctx, tunnelID); err != nil {
-			fmt.Printf("警告: %v\n", err)
+		if err := client.DeleteTunnel(ctx, tunnelID); err != nil && !cfapi.IsTunnelNotFound(err) {
+			return fmt.Errorf("删除远端隧道失败（已保留本地配置以便重试）: %w", err)
 		}
 
 		// 清空配置

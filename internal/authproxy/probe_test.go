@@ -1,10 +1,13 @@
 package authproxy
 
 import (
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -151,5 +154,130 @@ func TestProbePortsReturnsMissing(t *testing.T) {
 	missing := ProbePorts([]int{okPort, badPort})
 	if len(missing) != 1 || missing[0] != badPort {
 		t.Fatalf("missing = %v，期望仅 [%d]", missing, badPort)
+	}
+}
+
+// TestProxyRejectsUnauthenticatedWebSocket 回归测试：伪造 Upgrade: websocket 请求头不得绕过鉴权。
+func TestProxyRejectsUnauthenticatedWebSocket(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("UPSTREAM_SECRET"))
+	}))
+	defer upstream.Close()
+
+	port := freePort(t)
+	p, err := NewOnPort(Config{
+		Username: "admin", Password: "s3cret", TargetURL: upstream.URL, CookieTTL: time.Hour,
+	}, port)
+	if err != nil {
+		t.Fatalf("创建代理失败: %v", err)
+	}
+	if err := p.Start(); err != nil {
+		t.Fatalf("启动代理失败: %v", err)
+	}
+	defer func() { _ = p.Stop() }()
+	waitPort(t, port)
+
+	req, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:"+strconv.Itoa(port)+"/secret", nil)
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "websocket")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("请求失败: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if strings.Contains(string(body), "UPSTREAM_SECRET") {
+		t.Fatal("未认证请求携带 Upgrade: websocket 竟绕过了鉴权直达源站")
+	}
+	if !strings.Contains(string(body), "/___auth/login") {
+		t.Fatalf("期望返回登录页，实际 body: %s", string(body))
+	}
+}
+
+// TestProxyLoginUTF8AndRateLimit 验证登录 Cookie、UTF-8 用户名、健康端点隔离与暴力破解限流。
+func TestProxyLoginUTF8AndRateLimit(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("UPSTREAM_OK"))
+	}))
+	defer upstream.Close()
+
+	port := freePort(t)
+	p, err := NewOnPort(Config{
+		Username: "管理员:1", Password: "p@ssword", TargetURL: upstream.URL, CookieTTL: time.Hour,
+	}, port)
+	if err != nil {
+		t.Fatalf("创建代理失败: %v", err)
+	}
+	if err := p.Start(); err != nil {
+		t.Fatalf("启动代理失败: %v", err)
+	}
+	defer func() { _ = p.Stop() }()
+	waitPort(t, port)
+
+	baseURL := "http://127.0.0.1:" + strconv.Itoa(port)
+	client := &http.Client{
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	// 1. 携带代理头访问健康端点必须被拦截，不能泄露健康标记
+	hReq, _ := http.NewRequest(http.MethodGet, baseURL+HealthPath, nil)
+	hReq.Header.Set("CF-Connecting-IP", "203.0.113.5")
+	hResp, err := client.Do(hReq)
+	if err != nil {
+		t.Fatalf("健康端点请求失败: %v", err)
+	}
+	hBody, _ := io.ReadAll(hResp.Body)
+	hResp.Body.Close()
+	if strings.Contains(string(hBody), healthMarker) {
+		t.Fatal("来自 CF 代理的请求不应访问内部健康探活标记")
+	}
+
+	// 2. 正确登录应签发有效 Cookie 并放行至源站
+	form := url.Values{"username": {"管理员:1"}, "password": {"p@ssword"}}
+	loginResp, err := client.PostForm(baseURL+"/___auth/login", form)
+	if err != nil {
+		t.Fatalf("登录请求失败: %v", err)
+	}
+	loginResp.Body.Close()
+	if loginResp.StatusCode != http.StatusSeeOther && loginResp.StatusCode != http.StatusFound {
+		t.Fatalf("登录应返回 303/302，实际 %d", loginResp.StatusCode)
+	}
+	cookies := loginResp.Cookies()
+	if len(cookies) == 0 {
+		t.Fatal("登录后未收到 Cookie")
+	}
+
+	authReq, _ := http.NewRequest(http.MethodGet, baseURL+"/hello", nil)
+	for _, c := range cookies {
+		authReq.AddCookie(c)
+	}
+	authResp, err := client.Do(authReq)
+	if err != nil {
+		t.Fatalf("已认证请求失败: %v", err)
+	}
+	authBody, _ := io.ReadAll(authResp.Body)
+	authResp.Body.Close()
+	if string(authBody) != "UPSTREAM_OK" {
+		t.Fatalf("已认证请求未抵达源站，实际: %q", string(authBody))
+	}
+
+	// 3. 连续失败超过阈值应触发 429 限流
+	badForm := url.Values{"username": {"管理员:1"}, "password": {"wrong"}}
+	got429 := false
+	for i := 0; i < 15; i++ {
+		r, err := client.PostForm(baseURL+"/___auth/login", badForm)
+		if err != nil {
+			t.Fatalf("错误登录请求失败: %v", err)
+		}
+		r.Body.Close()
+		if r.StatusCode == http.StatusTooManyRequests {
+			got429 = true
+			break
+		}
+	}
+	if !got429 {
+		t.Fatal("连续错误登录应触发 429 限流")
 	}
 }

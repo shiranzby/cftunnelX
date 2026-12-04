@@ -1,6 +1,7 @@
 package logutil
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,8 +12,9 @@ import (
 )
 
 var (
-	bracketRe = regexp.MustCompile(`^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]\s*([A-Z]+)?\s*(.*)$`)
-	isoRe     = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.\d+)?Z\s+([A-Z]+)\s*(.*)$`)
+	// 仅匹配已知日志级别前缀，避免把正文中开头的全大写词（HTTP/DNS/TLS/SSH/API）误吞成级别
+	bracketRe = regexp.MustCompile(`^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]\s*(?:(INFO|INF|WARN|WRN|WARNING|ERROR|ERR|DEBUG)\s+)?(.*)$`)
+	isoRe     = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?Z\s+([A-Z]+)\s*(.*)$`)
 	writeMu   sync.Mutex
 )
 
@@ -20,9 +22,16 @@ func Timestamp() string {
 	return time.Now().Format("[2006-01-02 15:04:05]")
 }
 
+func sanitizeSingleLine(s string) string {
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return strings.TrimSpace(s)
+}
+
 func Format(level, msg string) string {
+	msg = sanitizeSingleLine(msg)
 	level = normalizeLevel(level, msg)
-	return fmt.Sprintf("%s%s %s", Timestamp(), level, strings.TrimSpace(msg))
+	return fmt.Sprintf("%s%s %s", Timestamp(), level, msg)
 }
 
 func Write(path, level, format string, args ...interface{}) {
@@ -38,7 +47,7 @@ func Append(path, line string) {
 	writeMu.Lock()
 	defer writeMu.Unlock()
 	_ = os.MkdirAll(filepath.Dir(path), 0700)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
 		return
 	}
@@ -47,7 +56,7 @@ func Append(path, line string) {
 }
 
 func NormalizeLine(line string) string {
-	line = strings.TrimSpace(strings.TrimPrefix(line, "\ufeff"))
+	line = sanitizeSingleLine(strings.TrimPrefix(line, "\ufeff"))
 	if line == "" {
 		return ""
 	}
@@ -56,8 +65,12 @@ func NormalizeLine(line string) string {
 		return fmt.Sprintf("[%s]%s %s", m[1], level, strings.TrimSpace(m[3]))
 	}
 	if m := isoRe.FindStringSubmatch(line); m != nil {
-		level := normalizeLevel(m[3], m[4])
-		return fmt.Sprintf("[%s %s]%s %s", m[1], m[2], level, strings.TrimSpace(m[4]))
+		ts := strings.Replace(m[1], "T", " ", 1)
+		if parsed, err := time.Parse(time.RFC3339, m[1]+"Z"); err == nil {
+			ts = parsed.Local().Format("2006-01-02 15:04:05")
+		}
+		level := normalizeLevel(m[2], m[3])
+		return fmt.Sprintf("[%s]%s %s", ts, level, strings.TrimSpace(m[3]))
 	}
 	return Format("", line)
 }
@@ -97,27 +110,44 @@ func normalizeLevel(level, msg string) string {
 	}
 }
 
+const maxWriterBuf = 64 * 1024
+
 type Writer struct {
 	Path  string
 	Level string
 	mu    sync.Mutex
-	buf   string
+	buf   bytes.Buffer
 }
 
 func (w *Writer) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.buf += string(p)
+	w.buf.Write(p)
 	for {
-		i := strings.IndexByte(w.buf, '\n')
+		data := w.buf.Bytes()
+		i := bytes.IndexByte(data, '\n')
 		if i < 0 {
+			if w.buf.Len() > maxWriterBuf {
+				line := strings.TrimRight(w.buf.String(), "\r")
+				w.buf.Reset()
+				w.emit(line)
+			}
 			break
 		}
-		line := strings.TrimRight(w.buf[:i], "\r")
-		w.buf = w.buf[i+1:]
-		if strings.TrimSpace(line) != "" {
-			Append(w.Path, NormalizeLine(line))
-		}
+		line := strings.TrimRight(string(data[:i]), "\r")
+		w.buf.Next(i + 1)
+		w.emit(line)
 	}
 	return len(p), nil
+}
+
+func (w *Writer) emit(line string) {
+	if strings.TrimSpace(line) == "" {
+		return
+	}
+	if w.Level != "" && !bracketRe.MatchString(line) && !isoRe.MatchString(line) {
+		Append(w.Path, Format(w.Level, line))
+		return
+	}
+	Append(w.Path, NormalizeLine(line))
 }

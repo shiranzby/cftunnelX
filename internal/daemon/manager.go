@@ -2,16 +2,58 @@ package daemon
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/shiranzby/cftunnelX/internal/config"
 	"github.com/shiranzby/cftunnelX/internal/logutil"
 )
+
+var tunnelLifecycleMu sync.Mutex
+
+func validTunnelID(tunnelID string) bool {
+	if tunnelID == "" || strings.Contains(tunnelID, "..") || strings.ContainsAny(tunnelID, `/\`) {
+		return false
+	}
+	return true
+}
+
+func writePIDFileAtomic(path string, pid int) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".pid-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if _, err := tmp.WriteString(strconv.Itoa(pid)); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
 
 // ts 返回时间戳 [2026-07-03 23:05:40]
 func ts() string {
@@ -75,10 +117,19 @@ func WaitTunnelStable(tunnelID string, timeout time.Duration) error {
 	return nil
 }
 
-// tailLogLines 返回日志文件最后 n 行，用于把失败原因直接呈现给用户。
+// tailLogLines 返回日志文件最后 n 行，采用尾部 seek 避免大日志文件导致 OOM。
 func tailLogLines(n int) string {
 	path := filepath.Join(config.LogDir(), "cftunnelX.log")
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Sprintf("  （无法读取日志 %s: %v）", path, err)
+	}
+	defer f.Close()
+	const maxRead int64 = 64 * 1024
+	if info, serr := f.Stat(); serr == nil && info.Size() > maxRead {
+		_, _ = f.Seek(info.Size()-maxRead, io.SeekStart)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxRead+1024))
 	if err != nil {
 		return fmt.Sprintf("  （无法读取日志 %s: %v）", path, err)
 	}
@@ -105,6 +156,9 @@ func tunnelPIDPath(tunnelID string) string {
 
 // Start 启动 cloudflared（token 模式，单隧道向后兼容）
 func Start(token string) error {
+	tunnelLifecycleMu.Lock()
+	defer tunnelLifecycleMu.Unlock()
+
 	binPath, err := EnsureCloudflared()
 	if err != nil {
 		return err
@@ -113,7 +167,10 @@ func Start(token string) error {
 		return fmt.Errorf("cloudflared 已在运行")
 	}
 
-	cmd := exec.Command(binPath, "tunnel", "--protocol", "http2", "run", "--token", token)
+	// 通过 TUNNEL_TOKEN 环境变量传递 token，避免在 ps /proc/<pid>/cmdline 中明文暴露；
+	// 强制保留 --protocol http2（WSL1 上 QUIC 不可用）。
+	cmd := exec.Command(binPath, "tunnel", "--protocol", "http2", "run")
+	cmd.Env = append(os.Environ(), "TUNNEL_TOKEN="+token)
 	configureCommand(cmd)
 	logFile, err := openCloudflaredLog()
 	if err != nil {
@@ -127,8 +184,11 @@ func Start(token string) error {
 	}
 	logFile.Close()
 
-	os.MkdirAll(config.RunDir(), 0700)
-	os.WriteFile(pidFilePath(), []byte(strconv.Itoa(cmd.Process.Pid)), 0600)
+	if err := writePIDFileAtomic(pidFilePath(), cmd.Process.Pid); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return fmt.Errorf("写入 PID 文件失败: %w", err)
+	}
 	reapProcess(cmd)
 	logf("cloudflared 已启动 (PID: %d)", cmd.Process.Pid)
 	return nil
@@ -136,6 +196,12 @@ func Start(token string) error {
 
 // StartTunnel 启动指定隧道（多隧道模式）
 func StartTunnel(tunnelID, token string) error {
+	if !validTunnelID(tunnelID) {
+		return fmt.Errorf("隧道 ID 无效: %q", tunnelID)
+	}
+	tunnelLifecycleMu.Lock()
+	defer tunnelLifecycleMu.Unlock()
+
 	binPath, err := EnsureCloudflared()
 	if err != nil {
 		return err
@@ -144,7 +210,10 @@ func StartTunnel(tunnelID, token string) error {
 		return fmt.Errorf("隧道 %s 已在运行", tunnelID)
 	}
 
-	cmd := exec.Command(binPath, "tunnel", "--protocol", "http2", "run", "--token", token)
+	// 通过 TUNNEL_TOKEN 环境变量传递 token，避免在 ps /proc/<pid>/cmdline 中明文暴露；
+	// 强制保留 --protocol http2（WSL1 上 QUIC 不可用）。
+	cmd := exec.Command(binPath, "tunnel", "--protocol", "http2", "run")
+	cmd.Env = append(os.Environ(), "TUNNEL_TOKEN="+token)
 	configureCommand(cmd)
 	logFile, err := openCloudflaredLog()
 	if err != nil {
@@ -160,8 +229,11 @@ func StartTunnel(tunnelID, token string) error {
 	// Web 进程反复启停隧道时累积文件句柄。
 	logFile.Close()
 
-	os.MkdirAll(config.RunDir(), 0700)
-	os.WriteFile(tunnelPIDPath(tunnelID), []byte(strconv.Itoa(cmd.Process.Pid)), 0600)
+	if err := writePIDFileAtomic(tunnelPIDPath(tunnelID), cmd.Process.Pid); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return fmt.Errorf("写入隧道 PID 文件失败: %w", err)
+	}
 	reapProcess(cmd)
 	logf("隧道 %s 已启动 (PID: %d)", tunnelID, cmd.Process.Pid)
 	return nil
@@ -169,11 +241,19 @@ func StartTunnel(tunnelID, token string) error {
 
 // Stop 停止 cloudflared（单隧道向后兼容）
 func Stop() error {
+	tunnelLifecycleMu.Lock()
+	defer tunnelLifecycleMu.Unlock()
+
 	pid, err := readPID()
-	if err != nil {
+	if err != nil || pid <= 0 {
+		_ = os.Remove(pidFilePath())
 		return fmt.Errorf("未找到运行中的 cloudflared")
 	}
-	if err := processKill(pid); err != nil {
+	if !processRunning(pid) {
+		_ = os.Remove(pidFilePath())
+		return nil
+	}
+	if err := processTerminateGraceful(pid, RestartGrace); err != nil {
 		return fmt.Errorf("停止 cloudflared 失败: %w", err)
 	}
 	os.Remove(pidFilePath())
@@ -183,16 +263,27 @@ func Stop() error {
 
 // StopTunnel 停止指定隧道
 func StopTunnel(tunnelID string) error {
+	if !validTunnelID(tunnelID) {
+		return fmt.Errorf("隧道 ID 无效: %q", tunnelID)
+	}
+	tunnelLifecycleMu.Lock()
+	defer tunnelLifecycleMu.Unlock()
+
 	pidFile := tunnelPIDPath(tunnelID)
 	data, err := os.ReadFile(pidFile)
 	if err != nil {
 		return fmt.Errorf("未找到运行中的隧道 %s", tunnelID)
 	}
 	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil {
-		return err
+	if err != nil || pid <= 0 {
+		_ = os.Remove(pidFile)
+		return fmt.Errorf("隧道 %s 的 PID 文件无效", tunnelID)
 	}
-	if err := processKill(pid); err != nil {
+	if !processRunning(pid) {
+		_ = os.Remove(pidFile)
+		return nil
+	}
+	if err := processTerminateGraceful(pid, RestartGrace); err != nil {
 		return fmt.Errorf("停止隧道 %s 失败: %w", tunnelID, err)
 	}
 	os.Remove(pidFile)

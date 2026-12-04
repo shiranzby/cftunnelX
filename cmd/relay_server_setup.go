@@ -2,6 +2,8 @@ package cmd
 
 import (
 	"fmt"
+	"net"
+	"strconv"
 	"strings"
 
 	"github.com/charmbracelet/huh"
@@ -46,10 +48,16 @@ var relayServerSetupCmd = &cobra.Command{
 }
 
 func runRelayServerSetup(cmd *cobra.Command, args []string) error {
+	if setupFrpsPort < 1 || setupFrpsPort > 65535 {
+		return fmt.Errorf("无效 frps 端口 %d（应为 1-65535）", setupFrpsPort)
+	}
 	// 阶段1: 收集 SSH 连接参数
 	sshCfg, err := collectSSHConfig()
 	if err != nil {
 		return err
+	}
+	if sshCfg.Port < 1 || sshCfg.Port > 65535 {
+		return fmt.Errorf("无效 SSH 端口 %d（应为 1-65535）", sshCfg.Port)
 	}
 
 	// 阶段2: 建立 SSH 连接
@@ -73,16 +81,17 @@ func runRelayServerSetup(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("远程安装失败: %w", err)
 	}
 
+	serverAddr := net.JoinHostPort(sshCfg.Host, strconv.Itoa(setupFrpsPort))
+
 	// 阶段5: 读回 token，配置本地
 	token, err := sshutil.RunCommandOutput(client,
 		`grep 'auth.token' /etc/frps/frps.toml | sed 's/.*"\(.*\)"/\1/'`)
 	if err != nil || token == "" {
 		fmt.Println("⚠ 无法自动读取 token，请手动查看远程 /etc/frps/frps.toml 并执行:")
-		fmt.Printf("  cftunnel relay init --server %s:%d --token <token>\n", sshCfg.Host, setupFrpsPort)
+		fmt.Printf("  cftunnel relay init --server %s --token <token>\n", serverAddr)
 		return nil
 	}
 
-	serverAddr := fmt.Sprintf("%s:%d", sshCfg.Host, setupFrpsPort)
 	cfg, err := config.Load()
 	if err != nil {
 		return err
@@ -228,7 +237,7 @@ func preflightChecks(client *ssh.Client) error {
 }
 
 func buildInstallScript(bindPort int) string {
-	return fmt.Sprintf(`set -euo pipefail
+	return fmt.Sprintf(`set -eu
 FRP_VERSION="0.66.0"
 BIND_PORT=%d
 INSTALL_DIR="/usr/local/bin"
@@ -238,39 +247,43 @@ ARCH=$(uname -m)
 case "$ARCH" in
     x86_64)  FRP_ARCH="amd64" ;;
     aarch64) FRP_ARCH="arm64" ;;
-    armv7l)  FRP_ARCH="arm" ;;
+    armv7l)  FRP_ARCH="arm_hf" ;;
     *)       echo "[ERROR] 不支持的架构: $ARCH"; exit 1 ;;
 esac
 
 FILENAME="frp_${FRP_VERSION}_linux_${FRP_ARCH}.tar.gz"
 DOWNLOAD_URL="https://github.com/fatedier/frp/releases/download/v${FRP_VERSION}/${FILENAME}"
-MIRRORS=("https://ghfast.top/" "https://gh-proxy.com/" "https://ghproxy.cn/" "")
 
 TMP_DIR=$(mktemp -d)
-trap "rm -rf $TMP_DIR" EXIT
+trap 'rm -rf "$TMP_DIR"' EXIT
 
-download_ok=false
-for mirror in "${MIRRORS[@]}"; do
+download_ok=0
+for mirror in "https://ghfast.top/" "https://gh-proxy.com/" "https://ghproxy.cn/" ""; do
     url="${mirror}${DOWNLOAD_URL}"
-    echo "[INFO] 尝试下载: ${mirror:-GitHub} ..."
+    src="${mirror:-GitHub}"
+    echo "[INFO] 尝试下载: ${src} ..."
     if curl -fsSL --connect-timeout 10 -o "$TMP_DIR/$FILENAME" "$url"; then
-        download_ok=true; echo "[INFO] 下载成功"; break
+        download_ok=1; echo "[INFO] 下载成功"; break
     fi
     echo "[WARN] 下载失败，尝试下一个源..."
 done
-[ "$download_ok" = false ] && echo "[ERROR] 所有下载源均失败" && exit 1
+[ "$download_ok" -eq 1 ] || { echo "[ERROR] 所有下载源均失败"; exit 1; }
 
 echo "[INFO] 正在解压..."
 tar -xzf "$TMP_DIR/$FILENAME" -C "$TMP_DIR"
-install -m 755 "$TMP_DIR/frp_${FRP_VERSION}_linux_${FRP_ARCH}/frps" "$INSTALL_DIR/frps"
+mkdir -p "$INSTALL_DIR"
+cp "$TMP_DIR/frp_${FRP_VERSION}_linux_${FRP_ARCH}/frps" "$INSTALL_DIR/.frps.new"
+chmod 755 "$INSTALL_DIR/.frps.new"
+mv -f "$INSTALL_DIR/.frps.new" "$INSTALL_DIR/frps"
 echo "[INFO] frps 已安装到 $INSTALL_DIR/frps"
 
-TOKEN=$(head -c 16 /dev/urandom | xxd -p)
+TOKEN=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
 mkdir -p "$CONFIG_DIR"
-cat > "$CONFIG_DIR/frps.toml" <<TOML
+(umask 077 && cat > "$CONFIG_DIR/frps.toml" <<TOML
 bindPort = ${BIND_PORT}
 auth.token = "${TOKEN}"
 TOML
+)
 chmod 600 "$CONFIG_DIR/frps.toml"
 
 cat > /etc/systemd/system/frps.service <<UNIT
