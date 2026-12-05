@@ -135,9 +135,8 @@ wails build -clean
 
 ### 发布产物清单（GitHub Releases）
 每次发布标签（`v*`）由 GitHub Actions 自动通过质量与安全门禁（`go vet`、`go test -race`、`govulncheck`、Shell 语法检查、私钥扫描）后打包并附带 **`checksums.txt`（SHA-256）**：
-- CLI 发行包：`linux/darwin/windows` × `amd64/arm64`（`.tar.gz` / `.zip` 及裸二进制）
-- Windows 浏览器 GUI 双击版与 Windows Portable 便携包（含 GUI + CLI + Wails 桌面端 + 内置 `cloudflared`）
-- Wails 原生桌面客户端（Windows / Linux / macOS）
+- CLI 发行包：`linux/darwin/windows` × `amd64/arm64`（`.tar.gz` / `.zip` 及 Windows `.exe`）
+- Windows 浏览器 GUI 双击版与 Windows Portable 完整便携包（已内置 GUI + CLI + Wails 原生桌面端 + `cloudflared`）
 - OpenWrt `.ipk` 软件包（`x86_64`、`aarch64_generic`、`arm_cortex-a7`、`mipsel_24kc`、`mips_24kc`、`riscv64`）
 - Docker 多架构镜像（`ghcr.io/shiranzby/cftunnelx:latest` 及版本标签）
 

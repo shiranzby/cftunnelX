@@ -218,66 +218,6 @@ jobs:
           name: release-windows-portable
           path: dist/*windows-portable.zip
 
-  wails:
-    name: Wails ${{ matrix.os }}
-    needs: [quality-gate]
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows
-            runner: windows-latest
-          - os: linux
-            runner: ubuntu-22.04
-          - os: macos
-            runner: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: stable
-          cache: true
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-          cache-dependency-path: desktop-client/frontend/package-lock.json
-      - name: Install Linux desktop dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.0-dev libayatana-appindicator3-dev librsvg2-dev
-      - name: Install Wails
-        run: go install github.com/wailsapp/wails/v2/cmd/wails@latest
-      - name: Install frontend dependencies
-        working-directory: desktop-client/frontend
-        run: npm ci
-      - name: Build Wails desktop
-        working-directory: desktop-client
-        run: wails build -clean
-      - name: Package Wails artifact
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p wails-dist
-          VERSION="${GITHUB_REF_NAME:-dev}"
-          case "${{ matrix.os }}" in
-            windows)
-              cp desktop-client/build/bin/cftunnelX-desktop.exe "wails-dist/cftunnelX-${VERSION}-desktop-windows-amd64.exe"
-              ;;
-            linux)
-              (cd desktop-client/build/bin && tar czf "../../../wails-dist/cftunnelX-${VERSION}-desktop-linux-amd64.tar.gz" cftunnelX-desktop)
-              ;;
-            macos)
-              (cd desktop-client/build/bin && zip -r "../../../wails-dist/cftunnelX-${VERSION}-desktop-macos.zip" .)
-              ;;
-          esac
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-wails-${{ matrix.os }}
-          path: wails-dist/*
-
   openwrt-ipk:
     name: OpenWrt IPK ${{ matrix.goarch }}${{ matrix.goarm }}
     needs: [quality-gate]
@@ -373,7 +313,7 @@ jobs:
   release:
     name: Publish GitHub Release & Checksums
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [cli, windows-gui, windows-portable, wails, openwrt-ipk, docker]
+    needs: [cli, windows-gui, windows-portable, openwrt-ipk, docker]
     runs-on: ubuntu-latest
     steps:
       - name: Download all release artifacts
