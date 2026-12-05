@@ -92,37 +92,34 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: "0"
         run: |
-          mkdir -p dist
+          mkdir -p build dist
           VERSION="${GITHUB_REF_NAME:-dev}"
-          go build -buildvcs=false -trimpath -ldflags "-s -w -X github.com/shiranzby/cftunnelX/cmd.Version=${VERSION}" -o "dist/cftunnelX-${VERSION}-${GOOS}-${GOARCH}${{ matrix.ext }}" .
-      # 打包成 install.sh / install.ps1 / cftunnelX update 所期望的归档命名：
+          go build -buildvcs=false -trimpath -ldflags "-s -w -X github.com/shiranzby/cftunnelX/cmd.Version=${VERSION}" -o "build/cftunnelX${{ matrix.ext }}" .
+      # 统一产出带扩展名的规范压缩归档（避免无后缀裸文件重复出现）：
       #   cftunnelX_<os>_<arch>.tar.gz （windows 为 .zip，内含 cftunnelX[.exe]）
+      # 与 install.sh / install.ps1 / cftunnelX update 完全一致。
       - name: Package release archive (unix)
-        if: startsWith(github.ref, 'refs/tags/') && matrix.goos != 'windows'
+        if: matrix.goos != 'windows'
         shell: bash
         env:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME}"
-          mkdir -p pkg
-          cp "dist/cftunnelX-${VERSION}-${GOOS}-${GOARCH}" pkg/cftunnelX
-          (cd pkg && tar czf "../dist/cftunnelX_${GOOS}_${GOARCH}.tar.gz" cftunnelX)
-          ls -l "dist/cftunnelX_${GOOS}_${GOARCH}.tar.gz"
+          (cd build && tar czf "../dist/cftunnelX_${GOOS}_${GOARCH}.tar.gz" cftunnelX)
+          ls -lh "dist/cftunnelX_${GOOS}_${GOARCH}.tar.gz"
       - name: Package release archive (windows)
-        if: startsWith(github.ref, 'refs/tags/') && matrix.goos == 'windows'
+        if: matrix.goos == 'windows'
         shell: pwsh
         env:
           GOARCH: ${{ matrix.goarch }}
         run: |
           $ErrorActionPreference = "Stop"
-          $version = $env:GITHUB_REF_NAME
+          $version = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "dev" }
           $arch = $env:GOARCH
-          New-Item -ItemType Directory -Force pkg | Out-Null
-          Copy-Item "dist/cftunnelX-$version-windows-$arch.exe" "pkg/cftunnelX.exe"
-          Compress-Archive -Path "pkg/cftunnelX.exe" -DestinationPath "dist/cftunnelX_windows_$arch.zip" -Force
-          Get-Item "dist/cftunnelX_windows_$arch.zip" | Select-Object Name, Length
+          Copy-Item "build/cftunnelX.exe" "dist/cftunnelX-$version-windows-$arch.exe"
+          Compress-Archive -Path "build/cftunnelX.exe" -DestinationPath "dist/cftunnelX_windows_$arch.zip" -Force
+          Get-Item "dist/*" | Select-Object Name, Length
       - uses: actions/upload-artifact@v4
         with:
           name: release-cli-${{ matrix.goos }}-${{ matrix.goarch }}
@@ -267,10 +264,10 @@ jobs:
           VERSION="${GITHUB_REF_NAME:-dev}"
           case "${{ matrix.os }}" in
             windows)
-              cp desktop-client/build/bin/cftunnelX-desktop.exe "wails-dist/cftunnelX-${VERSION}-desktop-windows.exe"
+              cp desktop-client/build/bin/cftunnelX-desktop.exe "wails-dist/cftunnelX-${VERSION}-desktop-windows-amd64.exe"
               ;;
             linux)
-              cp desktop-client/build/bin/cftunnelX-desktop "wails-dist/cftunnelX-${VERSION}-desktop-linux"
+              (cd desktop-client/build/bin && tar czf "../../../wails-dist/cftunnelX-${VERSION}-desktop-linux-amd64.tar.gz" cftunnelX-desktop)
               ;;
             macos)
               (cd desktop-client/build/bin && zip -r "../../../wails-dist/cftunnelX-${VERSION}-desktop-macos.zip" .)
@@ -351,6 +348,8 @@ jobs:
           tags: |
             type=ref,event=branch
             type=ref,event=tag
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
             type=raw,value=latest,enable={{is_default_branch}}
       - name: Login to GHCR
         if: github.event_name != 'pull_request'
@@ -364,6 +363,7 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64
+          provenance: false
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
@@ -373,7 +373,7 @@ jobs:
   release:
     name: Publish GitHub Release & Checksums
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [cli, windows-gui, windows-portable, wails, openwrt-ipk]
+    needs: [cli, windows-gui, windows-portable, wails, openwrt-ipk, docker]
     runs-on: ubuntu-latest
     steps:
       - name: Download all release artifacts
@@ -393,4 +393,14 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          body: |
+            ### 🐳 Docker 镜像（GitHub Packages / GHCR）
+            支持 `linux/amd64` 与 `linux/arm64`（内置对应架构 `cloudflared`）：
+            - **Package 页面**：https://github.com/users/${{ github.repository_owner }}/packages/container/package/cftunnelx
+            - **拉取当前版本**：`docker pull ghcr.io/${{ github.repository_owner }}/cftunnelx:${{ github.ref_name }}`
+            - **拉取最新版本**：`docker pull ghcr.io/${{ github.repository_owner }}/cftunnelx:latest`
+            - **Compose 一键更新**：`docker compose pull && docker compose up -d`
+
+            ### 🔐 校验文件完整性
+            下载 `checksums.txt` 后执行：`sha256sum -c --ignore-missing checksums.txt`
           files: release-assets/*

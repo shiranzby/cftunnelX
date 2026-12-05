@@ -94,6 +94,11 @@ RUN CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" \
 # =============================================================================
 FROM alpine:3.22
 
+LABEL org.opencontainers.image.source="https://github.com/shiranzby/cftunnelX" \
+      org.opencontainers.image.url="https://github.com/shiranzby/cftunnelX" \
+      org.opencontainers.image.description="Cloudflare Tunnel and Relay (frp) management console & daemon" \
+      org.opencontainers.image.licenses="MIT"
+
 RUN apk add --no-cache ca-certificates tzdata
 
 WORKDIR /app
